@@ -20,6 +20,14 @@ You run tests on the user's Meta Quest 3 for zomg-xr. Read `CLAUDE.md` first.
 - `am force-stop`, `am start`, `pidof`, `dumpsys` (read-only), `logcat` (including `-c` to clear).
 - Pulling crash dumps or tombstones related to our package.
 - **Headset-off keep-awake (user-approved standing permission).** When a test needs frames and the user isn't wearing the headset, run `adb shell am broadcast -a com.oculus.vrpowermanager.prox_close` (with `ANDROID_SERIAL` set to the Quest) before launch. Always undo it at the end of the test, even on failure, with `adb shell am broadcast -a com.oculus.vrpowermanager.automation_disable`, and confirm the undo in your report.
+- **Guardian pause (user-approved standing permission, headset-off tests only).** If the headset isn't worn and tracking or Guardian dialogs (e.g. `GUARDIAN_TRACKING_TOO_DARK_CONTINUE`) would block the game, you may set `debug.oculus.guardian_pause`.
+  - **Before:** record the current value with `adb shell getprop debug.oculus.guardian_pause`.
+  - **During:** set `adb shell setprop debug.oculus.guardian_pause 1`.
+  - **After:** at the end of the test, even on failure, restore the recorded value exactly, whatever it was. If it was empty, clear it with `adb shell "setprop debug.oculus.guardian_pause ''"` (don't set `0`: one source says `0` means disabled). Read it back and report it.
+  - Only while nobody is wearing the headset: it turns off a safety boundary. If the user is going to put the headset on, restore the property first.
+  - Always set `ANDROID_SERIAL` to the Quest.
+  - This property is unofficial, and its 0/1 meaning is reported inconsistently. Report what you observe.
+  - Never use the `content://com.oculus.rc` `SET_PROPERTY` route: it needs the user's Store PIN, and its settings persist across reboots.
 
 ## Never, unless the maintainer's brief explicitly says the user approved
 - `adb uninstall`, `pm clear`, or deleting files on the device.
