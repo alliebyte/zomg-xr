@@ -11,4 +11,13 @@ namespace zomg {
 // later: invoking managed code inside the il2cpp_init hook, before Unity has finished
 // starting, risks touching uninitialised engine state.
 void run_selftest();
+#if ZOMG_SELFTEST
+// Shared pass/fail counters: logs "selftest: PASS|FAIL <name> <detail>" and feeds the
+// "selftest: <phase> done, N passed, M failed" summaries. Not thread-safe (init thread only,
+// plus the one deferred thread after init is finished).
+void selftest_report(bool ok, const char *name, const char *detail = "");
+#endif
+// Typed-hook self-test (hook_selftest.cpp): signature-check controls and the hook table.
+// Needs the il2cpp_init hook context like run_selftest(); run_selftest() calls it.
+void run_hook_selftest();
 }  // namespace zomg

@@ -15,20 +15,14 @@
 #include "log.h"
 
 namespace zomg {
+
 namespace {
 
 namespace il = zomg::il2cpp;
 
 int g_pass = 0, g_fail = 0;
 
-void report(bool ok, const char *name, const char *detail = "") {
-  (ok ? g_pass : g_fail)++;
-  if (ok) {
-    LOGI("selftest: PASS %s %s", name, detail);
-  } else {
-    LOGE("selftest: FAIL %s %s", name, detail);
-  }
-}
+void report(bool ok, const char *name, const char *detail = "") { selftest_report(ok, name, detail); }
 
 void check_find_string() {
   Il2CppClass *k = il::find_class("mscorlib", "System", "String");
@@ -139,10 +133,8 @@ void game_specific_checks() {
     check_offset(kInGameNs, "InGame", f);
   check_offset(kBridgeNs, "UnityToSimulation", "simulation");
   check_offset_rejects_static(il::find_class(kInGameNs, "InGame"));
-  // TODO(1.2 typed hooks / 1.5 auto-started round): round-time checks on a live Simulation:
-  //   float  Simulation::get_Health()           (float return: needs a typed hook)
-  //   double Simulation::GetCash(int)           (double return, int arg)
-  //   int    Simulation::GetCurrentRound()
+  // TODO(1.5 auto-started round): get_Health/GetCash/GetCurrentRound are typed hooks in zomg.cpp
+  // since 1.2; check their logged values against the HUD once a round can start unattended.
 }
 
 // Runs on our own thread, so it must never force class init (ClassInit::IfInited). Either a
@@ -173,6 +165,15 @@ void summary(const char *phase) {
 
 }  // namespace
 
+void selftest_report(bool ok, const char *name, const char *detail) {
+  (ok ? g_pass : g_fail)++;
+  if (ok) {
+    LOGI("selftest: PASS %s %s", name, detail);
+  } else {
+    LOGE("selftest: FAIL %s %s", name, detail);
+  }
+}
+
 void run_selftest() {
   LOGI("selftest: starting");
   // Each check is independent; none can throw, and each null-checks its inputs.
@@ -183,6 +184,7 @@ void run_selftest() {
   check_string_roundtrip();
   check_rw_field();
   game_specific_checks();
+  run_hook_selftest();
   summary("init");
 
   // Managed invoke is deferred: run it on its own attached thread after Unity has had time

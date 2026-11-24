@@ -24,6 +24,8 @@ add_library(zomg SHARED
   zomg/zomg.cpp
   zomg/il2cpp_api.cpp
   zomg/il2cpp_helpers.cpp
+  zomg/hook.cpp
+  zomg/hook_selftest.cpp
   zomg/selftest.cpp)
 target_compile_options(zomg PRIVATE -Wall -Wextra)
 target_compile_features(zomg PRIVATE cxx_std_20)

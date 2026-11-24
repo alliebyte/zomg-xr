@@ -81,7 +81,16 @@ struct PropertyInfo;
   X(int32_t, il2cpp_class_value_size, (Il2CppClass *, uint32_t *))                              \
   X(bool, il2cpp_class_is_valuetype, (const Il2CppClass *))                                     \
   X(void, il2cpp_gc_wbarrier_set_field, (Il2CppObject *, void **, void *))                      \
-  X(void, il2cpp_free, (void *))
+  X(void, il2cpp_free, (void *))                                                                \
+  /* method/type introspection used by the typed hook signature check (hook.cpp) */             \
+  X(uint32_t, il2cpp_method_get_flags, (const MethodInfo *, uint32_t *))                        \
+  X(bool, il2cpp_method_is_instance, (const MethodInfo *))                                      \
+  X(bool, il2cpp_method_is_generic, (const MethodInfo *))                                       \
+  X(bool, il2cpp_type_is_byref, (const Il2CppType *))                                           \
+  X(int32_t, il2cpp_class_instance_size, (Il2CppClass *))                                       \
+  X(bool, il2cpp_class_is_enum, (const Il2CppClass *))                                          \
+  X(const Il2CppType *, il2cpp_class_enum_basetype, (Il2CppClass *))                            \
+  X(uint32_t, il2cpp_class_get_flags, (const Il2CppClass *))
 
 namespace zomg::il2cpp::api {
 
