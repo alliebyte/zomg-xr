@@ -3,3 +3,4 @@ build/
 keys/
 .DS_Store
 __pycache__/
+.claude/skills/
