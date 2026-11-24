@@ -13,6 +13,11 @@ set(PAGE_FLAGS "-Wl,-z,max-page-size=16384")
 # Proxy that replaces the game's libmain.so.
 add_library(main_proxy SHARED proxy/libmain_proxy.c)
 set_target_properties(main_proxy PROPERTIES OUTPUT_NAME main)
+# Dev hot-load of libzomg from external storage (debug.zomg.hotload=1). ON for development; OFF for player builds (M7),
+# where the code is not compiled in at all.
+option(ZOMG_DEV_HOTLOAD "Proxy can load libzomg.so from the app's external files dir (dev only)" ON)
+target_compile_definitions(main_proxy PRIVATE ZOMG_DEV_HOTLOAD=$<BOOL:${ZOMG_DEV_HOTLOAD}>)
+target_compile_options(main_proxy PRIVATE -Wall -Wextra)
 target_link_libraries(main_proxy log dl)
 target_link_options(main_proxy PRIVATE ${PAGE_FLAGS})
 

@@ -88,10 +88,13 @@ def main() -> None:
     ap.add_argument("apk_dir", type=Path, help="folder holding the user's base.apk and split_config.arm64_v8a.apk")
     ap.add_argument("--mod-dir", type=Path, default=ROOT / "build/native", help="folder with the built .so files")
     ap.add_argument("--out", type=Path, default=ROOT / "build/patched")
+    ap.add_argument("--split-only", action="store_true",
+                    help="only re-patch and re-sign the arm64 split (reuses the key); install with "
+                         "adb install-multiple -r -p com.ninjakiwi.bloonstd6 build/patched/split_config.arm64_v8a.apk")
     ap.add_argument("--keys", type=Path, default=ROOT / "keys")
     args = ap.parse_args()
 
-    for f in ("base.apk", SPLIT_NAME):
+    for f in ((SPLIT_NAME,) if args.split_only else ("base.apk", SPLIT_NAME)):
         if not (args.apk_dir / f).exists():
             sys.exit(f"missing {args.apk_dir / f}")
     for built in MOD_LIBS.values():
@@ -105,9 +108,10 @@ def main() -> None:
 
     patch_split(args.apk_dir / SPLIT_NAME, work / SPLIT_NAME, args.mod_dir)
     sign(tools, work / SPLIT_NAME, args.out / SPLIT_NAME, ks, pw, align=True)
-    sign(tools, args.apk_dir / "base.apk", args.out / "base.apk", ks, pw, align=False)
+    if not args.split_only:
+        sign(tools, args.apk_dir / "base.apk", args.out / "base.apk", ks, pw, align=False)
     shutil.rmtree(work)
-    print(f"patched APKs written to {args.out}")
+    print(f"patched {'split only' if args.split_only else 'APKs'} written to {args.out}")
 
 
 if __name__ == "__main__":

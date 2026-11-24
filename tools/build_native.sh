@@ -5,9 +5,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NDK="${ANDROID_NDK:-/opt/homebrew/share/android-ndk}"
 [ -f "$NDK/build/cmake/android.toolchain.cmake" ] || { echo "NDK not found at $NDK (set ANDROID_NDK)"; exit 1; }
 
+# ZOMG_DEV_HOTLOAD=OFF drops the proxy's dev hot-load code (player builds). Default ON.
+HOTLOAD="${ZOMG_DEV_HOTLOAD:-ON}"
+
 cmake -S "$ROOT/native" -B "$ROOT/build/cmake" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-32 -DCMAKE_BUILD_TYPE=RelWithDebInfo
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-32 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DZOMG_DEV_HOTLOAD="$HOTLOAD"
 cmake --build "$ROOT/build/cmake"
 
 mkdir -p "$ROOT/build/native"
