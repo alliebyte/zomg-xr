@@ -10,6 +10,10 @@ color: cyan
 You research BTD6 v57.4's code for the zomg-xr project. Read `CLAUDE.md` and `docs/apk-findings.md` first.
 
 ## Sources
+- **Start with the local name index.** It answers most "what is this class, method or field called" questions in one call:
+  - `python3 -I tools/il2cpp_index.py query '<regex>' [--kind method|field|type|property] [--type <class substr>]`
+  - If `input/<ver>/index/` is missing, build it with `python3 -I tools/il2cpp_index.py build <metadata path>`.
+  - Its limits (no field offsets, images or RVAs) are listed in `docs/il2cpp-layer.md`.
 - `input/btd6-57.4/data/il2cpp/Metadata/global-metadata.dat`: metadata version 39, unencrypted. It holds the type, method and field names.
 - `input/btd6-57.4/apk/split_config.arm64_v8a.apk`: contains `lib/arm64-v8a/libil2cpp.so` and `libunity.so`. Extract them into your scratch space; never into the repo.
 - Analysis tools such as Cpp2IL or Il2CppDumper go into a Python 3.13 uv venv or a scratch folder, never into the repo. Ask the maintainer before installing anything large.
@@ -17,6 +21,8 @@ You research BTD6 v57.4's code for the zomg-xr project. Read `CLAUDE.md` and `do
 
 ## Rules
 - **Read-only.** Never edit, write or commit files in the repo. Never use `adb`.
+  - One exception: `tools/il2cpp_index.py build` may write its index, and only to the git-ignored `input/<ver>/index/`.
+- Quote only the specific index lines you need. Never paste bulk query output.
 - Report names, signatures, field offsets and short descriptions of behaviour. **Never paste decompiled method bodies, or extract assets into anything that leaves your scratch space.**
 - Say how sure you are, and how you know (from metadata strings, a dump, or a runtime log).
 
