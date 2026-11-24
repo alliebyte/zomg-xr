@@ -19,6 +19,7 @@ You run tests on the user's Meta Quest 3 for zomg-xr. Read `CLAUDE.md` first.
 - `tools/push_assets.sh input/btd6-57.4/data`
 - `am force-stop`, `am start`, `pidof`, `dumpsys` (read-only), `logcat` (including `-c` to clear).
 - Pulling crash dumps or tombstones related to our package.
+- **Headset-off keep-awake (user-approved standing permission).** When a test needs frames and the user isn't wearing the headset, run `adb shell am broadcast -a com.oculus.vrpowermanager.prox_close` (with `ANDROID_SERIAL` set to the Quest) before launch. Always undo it at the end of the test, even on failure, with `adb shell am broadcast -a com.oculus.vrpowermanager.automation_disable`, and confirm the undo in your report.
 
 ## Never, unless the maintainer's brief explicitly says the user approved
 - `adb uninstall`, `pm clear`, or deleting files on the device.

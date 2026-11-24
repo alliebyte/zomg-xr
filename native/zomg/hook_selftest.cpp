@@ -17,7 +17,9 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
+#include "autoround.h"
 #include "hook.h"
 #include "il2cpp_helpers.h"
 #include "log.h"
@@ -55,6 +57,7 @@ constexpr uint32_t kLogCalls = 5;
 ZOMG_HOOK(HookMenuUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
   if (log_timed(kLogCalls, 5000)) LOGD("selftest: hook %s fired arg=- calls=%u", kName, calls());
   orig(self, mi);
+  zomg::autoround::on_menu_update();  // shares this hook (one hook per target); no-op unless the dev gate is on
 }
 
 ZOMG_HOOK(HookFloatArg, void, (Il2CppObject * self, float delta, const MethodInfo *mi)) {
@@ -242,7 +245,9 @@ void run_hook_selftest() {
     LOGD("selftest: hook table: installing %s", r.name);
     char name[96];
     snprintf(name, sizeof name, "hook table install %s", r.name);
-    selftest_report(r.install(), name);
+    bool installed = r.install();
+    selftest_report(installed, name);
+    if (strcmp(r.name, "HookMenuUpdate") == 0) zomg::autoround::note_menu_hook(installed);
   }
   LOGI("selftest: hook table: %d enabled, %d disabled", on, off);
   hk::log_summary();

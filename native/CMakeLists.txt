@@ -39,6 +39,10 @@ if(NOT ZOMG_LOG_MIN_LEVEL_NUM OR NOT ZOMG_LOG_MIN_LEVEL_UC MATCHES "^[VDIWE]$")
   message(FATAL_ERROR "ZOMG_LOG_MIN_LEVEL must be one of V, D, I, W, E (got '${ZOMG_LOG_MIN_LEVEL}')")
 endif()
 
+# Dev-only auto-round driver (autoround.cpp), runtime gate debug.zomg.autoround=1. ON for development; OFF for
+# player builds (M7): then the code and its strings are not compiled in at all.
+option(ZOMG_DEV_AUTOROUND "Build the dev-only auto-round driver and probes" ON)
+
 # The mod itself.
 add_library(zomg SHARED
   zomg/zomg.cpp
@@ -48,9 +52,12 @@ add_library(zomg SHARED
   zomg/hook.cpp
   zomg/hook_selftest.cpp
   zomg/selftest.cpp)
+if(ZOMG_DEV_AUTOROUND)
+  target_sources(zomg PRIVATE zomg/autoround.cpp)
+endif()
 target_compile_options(zomg PRIVATE -Wall -Wextra)
 target_compile_features(zomg PRIVATE cxx_std_20)
-target_compile_definitions(zomg PRIVATE ZOMG_SELFTEST=$<BOOL:${ZOMG_SELFTEST}> ZOMG_LOG_MIN_LEVEL=${ZOMG_LOG_MIN_LEVEL_NUM})
+target_compile_definitions(zomg PRIVATE ZOMG_SELFTEST=$<BOOL:${ZOMG_SELFTEST}> ZOMG_DEV_AUTOROUND=$<BOOL:${ZOMG_DEV_AUTOROUND}> ZOMG_LOG_MIN_LEVEL=${ZOMG_LOG_MIN_LEVEL_NUM})
 target_include_directories(zomg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/shadowhook/shadowhook/src/main/cpp/include)
 target_link_libraries(zomg shadowhook log)
 target_link_options(zomg PRIVATE ${PAGE_FLAGS})
