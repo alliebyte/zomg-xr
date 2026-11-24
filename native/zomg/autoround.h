@@ -22,10 +22,13 @@ void on_menu_update();
 void note_menu_hook(bool installed);
 // Called from the Simulation::RoundEnd hook (before the original runs). `sim` is the live Simulation.
 void on_round_end(Il2CppObject *sim, int round, int highest);
+// Called from the Simulation::GetCash hook after the original returned: records the game's own (sim, index).
+void note_cash(const void *sim, int index, double value);
 #else
 inline void install_hooks() {}
 inline void on_menu_update() {}
 inline void note_menu_hook(bool) {}
 inline void on_round_end(Il2CppObject *, int, int) {}
+inline void note_cash(const void *, int, double) {}
 #endif
 }  // namespace zomg::autoround

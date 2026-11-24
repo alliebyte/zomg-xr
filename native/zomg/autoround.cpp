@@ -19,6 +19,7 @@
 
 #include <sys/system_properties.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -94,7 +95,7 @@ struct Ctx {
 
 // TitleScreen lookups, resolved lazily on the first TitleScreen::Update (game thread).
 struct TitleCtx {
-  bool tried = false, ok = false;
+  bool ok = false;
   size_t o_open = 0, o_clicked = 0, o_start = 0;
   const MethodInfo *m_click = nullptr, *m_interactable = nullptr;
 };
@@ -118,8 +119,17 @@ struct Driver {
   bool started = false;
   bool round_end_logged = false;
   const void *match_sim = nullptr;  // Simulation* captured in drive_match; compared by address only, never dereferenced
+  bool cash_warned = false;       // "no index observed" WARN logged
+  bool cash_fail_warned = false;  // "GetCash(idx) failed" WARN logged
+  bool cash_index_logged = false;
+  bool reading = false;  // true while read_sim itself invokes GetCash, so the hook does not record our own call
 };
 Driver g;
+
+// Last GetCash call seen from the game (written by the SimGetCash hook via note_cash). Relaxed atomics, single
+// writer (game thread); the sim pointer is published last and compared by address only.
+std::atomic<int32_t> g_obs_idx{0};
+std::atomic<const void *> g_obs_sim{nullptr};
 
 int64_t now_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -288,19 +298,54 @@ bool resolve(Ctx &c) {
 struct SimVals {
   float health = 0, max_health = 0;
   double cash = 0;
+  bool cash_known = false;
   int32_t round = 0, end_round = 0;
 };
+
+// Cash is best-effort: GetCash needs the index the game itself uses, learned from its own calls (note_cash).
+void read_cash(const Ctx &c, Il2CppObject *sim, SimVals *v) {
+  v->cash_known = false;
+  const void *obs_sim = g_obs_sim.load(std::memory_order_relaxed);
+  if (obs_sim == nullptr || obs_sim != static_cast<const void *>(sim)) {
+    if (!g.cash_warned) {
+      g.cash_warned = true;
+      LOGW("autoround: no GetCash index observed for this simulation yet; cash=?");
+    }
+    return;
+  }
+  int32_t idx = g_obs_idx.load(std::memory_order_relaxed);
+  if (!g.cash_index_logged) {
+    g.cash_index_logged = true;
+    LOGI("autoround: game uses cashIndex=%d", idx);
+  }
+  void *cash_args[1] = {&idx};
+  Il2CppObject *r = nullptr;
+  g.reading = true;
+  bool ok = il::invoke(c.m_cash, sim, cash_args, &r) && unbox(r, &v->cash);
+  g.reading = false;
+  if (ok) {
+    v->cash_known = true;
+  } else if (!g.cash_fail_warned) {
+    g.cash_fail_warned = true;
+    LOGW("autoround: GetCash(%d) failed; cash=?", idx);
+  }
+}
+
+void fmt_cash(const SimVals &v, char *buf, size_t n) {
+  if (v.cash_known) snprintf(buf, n, "%.0f", v.cash);
+  else snprintf(buf, n, "?");
+}
 
 bool read_sim(const Ctx &c, Il2CppObject *sim, SimVals *v) {
   if (sim == nullptr) return false;
   Il2CppObject *r = nullptr;
-  int32_t idx = 0;
-  void *cash_args[1] = {&idx};
-  return il::invoke(c.m_health, sim, nullptr, &r) && unbox(r, &v->health) &&
-         il::invoke(c.m_max_health, sim, nullptr, &r) && unbox(r, &v->max_health) &&
-         il::invoke(c.m_cash, sim, cash_args, &r) && unbox(r, &v->cash) &&
-         il::invoke(c.m_round, sim, nullptr, &r) && unbox(r, &v->round) &&
-         il::invoke(c.m_end_round, sim, nullptr, &r) && unbox(r, &v->end_round);
+  bool ok = il::invoke(c.m_health, sim, nullptr, &r) && unbox(r, &v->health) &&
+            il::invoke(c.m_max_health, sim, nullptr, &r) && unbox(r, &v->max_health) &&
+            il::invoke(c.m_round, sim, nullptr, &r) && unbox(r, &v->round) &&
+            il::invoke(c.m_end_round, sim, nullptr, &r) && unbox(r, &v->end_round);
+  if (!ok) return false;
+  read_cash(c, sim, v);
+  return true;
 }
 
 Il2CppObject *sim_of_ingame(const Ctx &c, Il2CppObject *ingame) {
@@ -461,8 +506,10 @@ void drive_match(Ctx &c, Il2CppObject *ingame) {
   g.match_sim = sim;
   SimVals v;
   if (!read_sim(c, sim, &v)) return give_up("could not read Simulation values");
-  LOGI("autoround: match ready health=%.0f maxHealth=%.0f cash=%.0f round=%d endRound=%d",
-       static_cast<double>(v.health), static_cast<double>(v.max_health), v.cash, v.round, v.end_round);
+  char cash[32];
+  fmt_cash(v, cash, sizeof(cash));
+  LOGI("autoround: match ready health=%.0f maxHealth=%.0f cash=%s round=%d endRound=%d",
+       static_cast<double>(v.health), static_cast<double>(v.max_health), cash, v.round, v.end_round);
 
   auto *bridge = il::read_field<Il2CppObject *>(ingame, c.g_bridge);
   if (!il::invoke(c.m_start_round, bridge, nullptr)) return give_up("StartRound threw");
@@ -484,9 +531,11 @@ void monitor(Ctx &c, Il2CppObject *ingame, int64_t now) {
     g.state = State::Done;
     return;
   }
-  LOGI("autoround: t=+%llds health=%.0f maxHealth=%.0f cash=%.0f round=%d endRound=%d",
+  char cash[32];
+  fmt_cash(v, cash, sizeof(cash));
+  LOGI("autoround: t=+%llds health=%.0f maxHealth=%.0f cash=%s round=%d endRound=%d",
        static_cast<long long>((now - g.run_start_ms) / 1000), static_cast<double>(v.health),
-       static_cast<double>(v.max_health), v.cash, v.round, v.end_round);
+       static_cast<double>(v.max_health), cash, v.round, v.end_round);
   if (now - g.run_start_ms >= kMonitorMs) {
     LOGI("autoround: monitoring finished");
     g.state = State::Done;
@@ -523,7 +572,6 @@ void drive_title(Il2CppObject *self) {
   int64_t now = now_ms();
   if (g.title_first_ms == 0) {
     g.title_first_ms = now;
-    g.t.tried = true;
     g.t.ok = resolve_title(g.t);
     if (!g.t.ok) {
       // Not fatal: a manual tap on Start still lets the driver continue from MainMenu.
@@ -532,9 +580,10 @@ void drive_title(Il2CppObject *self) {
       return;
     }
     auto *btn = il::read_field<Il2CppObject *>(self, g.t.o_start);
+    int interactable = button_interactable(g.t, btn);
     LOGI("autoround: TitleScreen is live: OpenAnimationFinished=%d playButtonClicked=%d startButton=%s interactable=%d",
          il::read_field<bool>(self, g.t.o_open) ? 1 : 0, il::read_field<bool>(self, g.t.o_clicked) ? 1 : 0,
-         btn != nullptr ? "set" : "null", button_interactable(g.t, btn));
+         btn != nullptr ? "set" : "null", interactable);
     return;
   }
   if (!g.t.ok) return;
@@ -555,6 +604,14 @@ void drive_title(Il2CppObject *self) {
   LOGI("autoround: OnPlayButtonClicked returned; waiting for MainMenu");
 }
 
+// The after-click deadline: MainMenu must show up within kAfterClickMs of the Start click. Checked from every hook the
+// driver owns (title, menu, in-game) so a give-up is always logged.
+void check_after_click_deadline(int64_t now) {
+  if (g.state != State::WaitMenu) return;
+  if (g.clicked && g.menu_first_ms == 0 && g.click_ms != 0 && now - g.click_ms >= kAfterClickMs)
+    give_up("MainMenu did not appear within 60 s of the Start click");
+}
+
 // ---- Hooks ----
 // Shares the menu hook with the self-test when that is built (never hook one target twice).
 ZOMG_HOOK(AutoMenuUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
@@ -564,6 +621,10 @@ ZOMG_HOOK(AutoMenuUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
 
 ZOMG_HOOK(AutoInGameUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
   orig(self, mi);
+  if (g.state == State::WaitMenu) {
+    check_after_click_deadline(now_ms());
+    return;
+  }
   if (g.state != State::Loaded && g.state != State::Running) return;
   Ctx &c = g.c;
   if (self == nullptr || !c.resolved) return;
@@ -628,8 +689,7 @@ ZOMG_HOOK(ProbeLoadMap, void, (Il2CppObject * self, Il2CppString *mapId, const M
 ZOMG_HOOK(AutoTitleUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
   orig(self, mi);
   if (g.state == State::WaitMenu) {  // after the click, MainMenu must show up in time
-    if (g.clicked && g.menu_first_ms == 0 && g.click_ms != 0 && now_ms() - g.click_ms >= kAfterClickMs)
-      give_up("MainMenu did not appear within 60 s of the Start click");
+    check_after_click_deadline(now_ms());
     return;
   }
   if (g.state != State::WaitTitle || self == nullptr) return;  // cheap exit
@@ -705,6 +765,10 @@ void note_menu_hook(bool installed) {
 }
 
 void on_menu_update() {
+  if (g.state == State::WaitMenu) {
+    check_after_click_deadline(now_ms());
+    if (g.state != State::WaitMenu) return;
+  }
   if (g.state == State::Loaded) {  // menu still up after LoadGame: enforce the deadline here too
     if (now_ms() - g.loaded_ms >= kLoadedMs) give_up("match did not start within 120 s");
     return;
@@ -725,14 +789,24 @@ void on_menu_update() {
   drive_menu(g.c);
 }
 
+void note_cash(const void *sim, int32_t index, double value) {
+  (void)value;
+  if (!driver_active()) return;  // gate off or driver finished: no-op
+  if (g.reading) return;  // our own GetCash call from read_sim
+  g_obs_idx.store(index, std::memory_order_relaxed);
+  g_obs_sim.store(sim, std::memory_order_relaxed);
+}
+
 void on_round_end(Il2CppObject *sim, int round, int highest) {
   if (g.state != State::Running || !g.started || g.round_end_logged) return;
   if (sim == nullptr || static_cast<const void *>(sim) != g.match_sim) return;
   g.round_end_logged = true;
   SimVals v;
   if (read_sim(g.c, sim, &v)) {
-    LOGI("autoround: first RoundEnd round=%d highest=%d health=%.0f cash=%.0f simRound=%d", round, highest,
-         static_cast<double>(v.health), v.cash, v.round);
+    char cash[32];
+    fmt_cash(v, cash, sizeof(cash));
+    LOGI("autoround: first RoundEnd round=%d highest=%d health=%.0f cash=%s simRound=%d", round, highest,
+         static_cast<double>(v.health), cash, v.round);
   } else {
     LOGI("autoround: first RoundEnd round=%d highest=%d (simulation not readable)", round, highest);
   }

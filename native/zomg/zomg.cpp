@@ -57,6 +57,7 @@ ZOMG_HOOK(SimGetHealth, float, (Simulation * self, const MethodInfo *mi)) {
 
 ZOMG_HOOK(SimGetCash, double, (Simulation * self, int32_t cashIndex, const MethodInfo *mi)) {
   double c = orig(self, cashIndex, mi);
+  zomg::autoround::note_cash(self, cashIndex, c);  // dev-only, no-op by default
   if (log_timed()) LOGD("Simulation::GetCash(%d) = %.2f (call #%u)", cashIndex, c, calls());
   return c;
 }
