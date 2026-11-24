@@ -11,13 +11,20 @@
 namespace zomg::il2cpp {
 namespace {
 
-constexpr int kFieldAttributeStatic = 0x10;
+constexpr int kFieldAttributeStatic = kFieldAttrStatic;
 // System.String layout assumption (see header).
 constexpr size_t kStringLengthOffset = 0x10;
 constexpr size_t kStringCharsOffset = 0x14;
 
-std::mutex g_cache_mutex;
-std::map<std::string, Il2CppClass *> g_class_cache;
+// Never destroyed: hooks and detached threads may still look classes up during process exit.
+struct ClassCache {
+  std::mutex mutex;
+  std::map<std::string, Il2CppClass *> map;
+};
+ClassCache &class_cache() {
+  static ClassCache *c = new ClassCache();
+  return *c;
+}
 
 bool image_matches(const Il2CppImage *img, const char *want) {
   const char *n = api::il2cpp_image_get_name(img);
@@ -38,9 +45,10 @@ Il2CppClass *find_class_impl(const char *image_name, const char *ns, const char 
   if (ns == nullptr) ns = "";
   std::string key = std::string(image_name ? image_name : "*") + "|" + ns + "|" + name;
   {
-    std::lock_guard<std::mutex> lock(g_cache_mutex);
-    auto it = g_class_cache.find(key);
-    if (it != g_class_cache.end()) return it->second;
+    ClassCache &c = class_cache();
+    std::lock_guard<std::mutex> lock(c.mutex);
+    auto it = c.map.find(key);
+    if (it != c.map.end()) return it->second;
   }
   Il2CppDomain *domain = api::il2cpp_domain_get();
   if (domain == nullptr) {
@@ -59,8 +67,9 @@ Il2CppClass *find_class_impl(const char *image_name, const char *ns, const char 
     if (image_name != nullptr && !image_matches(img, image_name)) continue;
     if (Il2CppClass *k = api::il2cpp_class_from_name(img, ns, name)) {
       LOGI("found %s.%s in %s", ns, name, api::il2cpp_image_get_name(img));
-      std::lock_guard<std::mutex> lock(g_cache_mutex);
-      g_class_cache[key] = k;
+      ClassCache &c = class_cache();
+      std::lock_guard<std::mutex> lock(c.mutex);
+      c.map[key] = k;
       return k;
     }
   }
@@ -128,21 +137,34 @@ std::optional<size_t> field_offset(Il2CppClass *klass, const char *name) {
     LOGE("field_offset: il2cpp_field_get_offset not exported");
     return std::nullopt;
   }
-  if (api::il2cpp_field_get_flags != nullptr && (api::il2cpp_field_get_flags(f) & kFieldAttributeStatic) != 0) {
+  if (api::il2cpp_field_get_flags == nullptr) {
+    LOGE("field_offset: il2cpp_field_get_flags not exported, cannot rule out a static field");
+    return std::nullopt;
+  }
+  if ((api::il2cpp_field_get_flags(f) & kFieldAttributeStatic) != 0) {
     LOGE("field_offset: %s is static", name);
     return std::nullopt;
   }
   return api::il2cpp_field_get_offset(f);
 }
 
+bool is_static(FieldInfo *field) {
+  if (field == nullptr || api::il2cpp_field_get_flags == nullptr) return false;
+  return (api::il2cpp_field_get_flags(field) & kFieldAttrStatic) != 0;
+}
+
+std::string type_name(const Il2CppType *t) {
+  if (t == nullptr || api::il2cpp_type_get_name == nullptr) return "?";
+  char *n = api::il2cpp_type_get_name(t);
+  if (n == nullptr) return "?";
+  std::string out = n;
+  if (api::il2cpp_free != nullptr) api::il2cpp_free(n);  // otherwise leaked: no safe way to free it
+  return out;
+}
+
 void *method_ptr(const MethodInfo *m) {
-  if (m == nullptr) {
-    LOGE("method_ptr: null MethodInfo");
-    return nullptr;
-  }
-  void *p = *reinterpret_cast<void *const *>(m);  // MethodInfo::methodPointer is the first field
-  if (p == nullptr) LOGE("method_ptr: %s has no native pointer (abstract/generic?)", api::il2cpp_method_get_name(m));
-  return p;
+  if (m == nullptr) return nullptr;
+  return *reinterpret_cast<void *const *>(m);  // MethodInfo::methodPointer is the first field
 }
 
 namespace detail {
@@ -155,15 +177,119 @@ bool check_obj(const void *obj, size_t offset, const char *what) {
   return true;
 }
 
-static void ensure_class_init(FieldInfo *field) {
-  if (api::il2cpp_field_get_parent != nullptr && api::il2cpp_runtime_class_init != nullptr) {
-    if (Il2CppClass *k = api::il2cpp_field_get_parent(field)) api::il2cpp_runtime_class_init(k);
-  } else {
-    LOGW("static field access: cannot force class init (il2cpp_field_get_parent/il2cpp_runtime_class_init missing)");
+// Size in bytes of a static field's storage, or nullopt (fail closed).
+// Primitives and reference kinds are sized from the Il2CppTypeEnum; value types and generic
+// instances go through il2cpp_class_from_type + il2cpp_class_is_valuetype +
+// il2cpp_class_value_size. If il2cpp_class_value_size (or the other two) is missing, structs
+// cannot be sized, so those fields are refused rather than guessed.
+static std::optional<size_t> field_value_size(FieldInfo *field) {
+  if (api::il2cpp_field_get_type == nullptr) {
+    LOGE("static field access: il2cpp_field_get_type not exported, cannot check field size");
+    return std::nullopt;
+  }
+  const Il2CppType *type = api::il2cpp_field_get_type(field);
+  if (type == nullptr) {
+    LOGE("static field access: field has no type");
+    return std::nullopt;
+  }
+  switch (api::il2cpp_type_get_type(type)) {
+    case 0x02: case 0x04: case 0x05:  // bool, i1, u1
+      return 1;
+    case 0x03: case 0x06: case 0x07:  // char, i2, u2
+      return 2;
+    case 0x08: case 0x09: case 0x0c:  // i4, u4, r4
+      return 4;
+    case 0x0a: case 0x0b: case 0x0d:  // i8, u8, r8
+      return 8;
+    case 0x0e: case 0x0f: case 0x10: case 0x12: case 0x14:  // string, ptr, byref, class, array
+    case 0x18: case 0x19: case 0x1b: case 0x1c: case 0x1d:  // i, u, fnptr, object, szarray
+      return sizeof(void *);
+    case 0x11: case 0x15: {  // valuetype (incl. enums), generic instance
+      if (api::il2cpp_class_from_type == nullptr || api::il2cpp_class_is_valuetype == nullptr) {
+        LOGE("static field access: il2cpp_class_from_type/is_valuetype not exported, cannot size struct field");
+        return std::nullopt;
+      }
+      Il2CppClass *k = api::il2cpp_class_from_type(type);
+      if (k == nullptr) {
+        LOGE("static field access: il2cpp_class_from_type returned null");
+        return std::nullopt;
+      }
+      if (!api::il2cpp_class_is_valuetype(k)) return sizeof(void *);  // generic reference type
+      if (api::il2cpp_class_value_size == nullptr) {
+        LOGE("static field access: il2cpp_class_value_size not exported, refusing struct-typed static field");
+        return std::nullopt;
+      }
+      // Force class setup (field layout), not the static constructor, so the size is valid:
+      // iterating the fields once makes IL2CPP set the class up.
+      if (api::il2cpp_class_get_fields != nullptr) {
+        void *it = nullptr;
+        while (api::il2cpp_class_get_fields(k, &it) != nullptr) {
+        }
+      }
+      uint32_t align = 0;
+      int32_t sz = api::il2cpp_class_value_size(k, &align);
+      if (sz <= 0) {
+        LOGE("static field access: il2cpp_class_value_size returned %d", sz);
+        return std::nullopt;
+      }
+      return static_cast<size_t>(sz);
+    }
+    default:
+      LOGE("static field access: unsupported field type 0x%x", api::il2cpp_type_get_type(type));
+      return std::nullopt;
   }
 }
 
-bool static_get_raw(FieldInfo *field, void *out) {
+// All the fail-closed checks shared by static get/set.
+static bool static_access_ok(FieldInfo *field, size_t size, const char *what, ClassInit init) {
+  if (api::il2cpp_field_get_flags == nullptr) {
+    LOGE("%s: il2cpp_field_get_flags not exported, cannot verify the field is static", what);
+    return false;
+  }
+  if ((api::il2cpp_field_get_flags(field) & kFieldAttributeStatic) == 0) {
+    LOGE("%s: field is not static", what);
+    return false;
+  }
+  std::optional<size_t> fs = field_value_size(field);
+  if (!fs) return false;
+  if (*fs != size) {
+    LOGE("%s: size mismatch (sizeof(T)=%zu, field=%zu)", what, size, *fs);
+    return false;
+  }
+  if (api::il2cpp_field_get_parent == nullptr) {
+    LOGE("%s: il2cpp_field_get_parent not exported, cannot check class init", what);
+    return false;
+  }
+  Il2CppClass *k = api::il2cpp_field_get_parent(field);
+  if (k == nullptr) {
+    LOGE("%s: il2cpp_field_get_parent returned null", what);
+    return false;
+  }
+  if (init == ClassInit::Force) {
+    if (api::il2cpp_runtime_class_init == nullptr) {
+      LOGE("%s: il2cpp_runtime_class_init not exported, cannot force class init", what);
+      return false;
+    }
+    try {
+      api::il2cpp_runtime_class_init(k);
+    } catch (...) {
+      LOGE("%s: exception during class init", what);
+      return false;
+    }
+    return true;
+  }
+  if (api::il2cpp_class_is_inited == nullptr) {
+    LOGE("%s: il2cpp_class_is_inited not exported, failing closed (class init not checked)", what);
+    return false;
+  }
+  if (!api::il2cpp_class_is_inited(k)) {
+    LOGW("%s: class not initialised, not touching the static field (ClassInit::IfInited)", what);
+    return false;
+  }
+  return true;
+}
+
+bool static_get_raw(FieldInfo *field, void *out, size_t size, ClassInit init) {
   if (field == nullptr || out == nullptr) {
     LOGE("static_get: null field or out");
     return false;
@@ -172,12 +298,12 @@ bool static_get_raw(FieldInfo *field, void *out) {
     LOGE("static_get: il2cpp_field_static_get_value not exported");
     return false;
   }
-  ensure_class_init(field);
+  if (!static_access_ok(field, size, "static_get", init)) return false;
   api::il2cpp_field_static_get_value(field, out);
   return true;
 }
 
-bool static_set_raw(FieldInfo *field, void *in) {
+bool static_set_raw(FieldInfo *field, void *in, size_t size, ClassInit init) {
   if (field == nullptr || in == nullptr) {
     LOGE("static_set: null field or value");
     return false;
@@ -186,12 +312,33 @@ bool static_set_raw(FieldInfo *field, void *in) {
     LOGE("static_set: il2cpp_field_static_set_value not exported");
     return false;
   }
-  ensure_class_init(field);
+  if (api::il2cpp_field_get_flags != nullptr) {
+    int fl = api::il2cpp_field_get_flags(field);
+    if ((fl & kFieldAttrLiteral) != 0) {
+      LOGE("static_set: field is a literal (const), refusing");
+      return false;
+    }
+    if ((fl & kFieldAttrInitOnly) != 0) {
+      LOGW("static_set: field is init-only (static readonly), refusing");
+      return false;
+    }
+  }
+  if (!static_access_ok(field, size, "static_set", init)) return false;
   api::il2cpp_field_static_set_value(field, in);
   return true;
 }
 
 }  // namespace detail
+
+bool write_ref_field(Il2CppObject *obj, size_t offset, void *value) {
+  if (!detail::check_obj(obj, offset, "write_ref_field")) return false;
+  if (api::il2cpp_gc_wbarrier_set_field == nullptr) {
+    LOGE("write_ref_field: il2cpp_gc_wbarrier_set_field not exported");
+    return false;
+  }
+  api::il2cpp_gc_wbarrier_set_field(obj, reinterpret_cast<void **>(reinterpret_cast<char *>(obj) + offset), value);
+  return true;
+}
 
 std::string to_utf8(Il2CppString *s) {
   if (s == nullptr) return std::string();
@@ -252,18 +399,41 @@ Il2CppString *new_string(const char *utf8) {
   return s;
 }
 
-bool attach_current_thread() {
-  if (api::il2cpp_thread_current != nullptr && api::il2cpp_thread_current() != nullptr) return true;
+bool attach_current_thread(Il2CppThread **attached_out) {
+  if (attached_out != nullptr) *attached_out = nullptr;
+  const bool can_tell = api::il2cpp_thread_current != nullptr;
+  if (can_tell && api::il2cpp_thread_current() != nullptr) return true;
   if (api::il2cpp_thread_attach == nullptr || api::il2cpp_domain_get == nullptr) {
     LOGE("attach_current_thread: il2cpp_thread_attach not exported");
     return false;
   }
   Il2CppDomain *d = api::il2cpp_domain_get();
-  if (d == nullptr || api::il2cpp_thread_attach(d) == nullptr) {
+  Il2CppThread *t = d ? api::il2cpp_thread_attach(d) : nullptr;
+  if (t == nullptr) {
     LOGE("attach_current_thread: attach failed");
     return false;
   }
+  // Without il2cpp_thread_current we can't know whether this thread was already attached,
+  // so never claim ownership (and never detach).
+  if (!can_tell) {
+    LOGW("attach_current_thread: attached but il2cpp_thread_current is missing, cannot detach later");
+  } else if (attached_out != nullptr) {
+    *attached_out = t;
+  }
   return true;
+}
+
+ScopedAttach::~ScopedAttach() {
+  if (thread_ == nullptr) return;
+  if (api::il2cpp_thread_detach == nullptr) {
+    LOGW("ScopedAttach: il2cpp_thread_detach not exported, leaving thread attached");
+    return;
+  }
+  try {
+    api::il2cpp_thread_detach(thread_);
+  } catch (...) {
+    LOGE("ScopedAttach: exception in il2cpp_thread_detach");
+  }
 }
 
 bool invoke(const MethodInfo *m, void *obj, void **args, Il2CppObject **ret) {

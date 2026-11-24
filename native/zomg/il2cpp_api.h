@@ -44,6 +44,8 @@ struct PropertyInfo;
   X(const char *, il2cpp_class_get_name, (Il2CppClass *))                                       \
   X(const char *, il2cpp_class_get_namespace, (Il2CppClass *))                                  \
   X(void, il2cpp_runtime_class_init, (Il2CppClass *))                                           \
+  X(bool, il2cpp_class_is_inited, (const Il2CppClass *))                                        \
+  X(FieldInfo *, il2cpp_class_get_fields, (Il2CppClass *, void **))                             \
   /* fields */                                                                                  \
   X(FieldInfo *, il2cpp_class_get_field_from_name, (Il2CppClass *, const char *))               \
   X(size_t, il2cpp_field_get_offset, (FieldInfo *))                                             \
@@ -71,7 +73,15 @@ struct PropertyInfo;
   X(Il2CppObject *, il2cpp_runtime_invoke, (const MethodInfo *, void *, void **, Il2CppException **)) \
   X(void, il2cpp_format_exception, (const Il2CppException *, char *, int))                      \
   X(Il2CppThread *, il2cpp_thread_attach, (Il2CppDomain *))                                     \
-  X(Il2CppThread *, il2cpp_thread_current, ())
+  X(Il2CppThread *, il2cpp_thread_current, ())                                                  \
+  X(void, il2cpp_thread_detach, (Il2CppThread *))                                               \
+  /* types, sizes, memory */                                                                    \
+  X(const Il2CppType *, il2cpp_field_get_type, (FieldInfo *))                                   \
+  X(Il2CppClass *, il2cpp_class_from_type, (const Il2CppType *))                                \
+  X(int32_t, il2cpp_class_value_size, (Il2CppClass *, uint32_t *))                              \
+  X(bool, il2cpp_class_is_valuetype, (const Il2CppClass *))                                     \
+  X(void, il2cpp_gc_wbarrier_set_field, (Il2CppObject *, void **, void *))                      \
+  X(void, il2cpp_free, (void *))
 
 namespace zomg::il2cpp::api {
 

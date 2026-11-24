@@ -86,7 +86,7 @@ void describe_and_maybe_hook(const Target &t, const MethodInfo *m) {
   for (uint32_t p = 0; p < nparams && off < static_cast<int>(sizeof sig); p++) {
     const Il2CppType *pt = api::il2cpp_method_get_param(m, p);
     if (is_unsafe_for_forwarder(api::il2cpp_type_get_type(pt))) safe = false;
-    off += snprintf(sig + off, sizeof sig - off, "%s%s", p ? ", " : "", api::il2cpp_type_get_name(pt));
+    off += snprintf(sig + off, sizeof sig - off, "%s%s", p ? ", " : "", type_name(pt).c_str());
   }
   if (off < static_cast<int>(sizeof sig)) snprintf(sig + off, sizeof sig - off, ")");
   // this + params + hidden MethodInfo* must fit in x0-x7.

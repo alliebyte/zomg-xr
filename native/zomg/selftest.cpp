@@ -2,7 +2,12 @@
 
 #if ZOMG_SELFTEST
 
+#include <pthread.h>
+
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -86,23 +91,85 @@ void check_rw_field() {
   report(ok, "read_field<int32_t> String length == 4");
 }
 
-void check_invoke_unity_version() {
+// Invokes a static, 0-parameter, string-returning method of UnityEngine.Application.
+// NOTE: this runs on our own attached thread. Some Application getters are main-thread-only
+// in Unity and may fail for threading reasons; that is not a helper bug.
+void check_invoke_app_string(const char *method, const char *expect) {
   Il2CppClass *k = il::find_class("UnityEngine", "Application");
-  const MethodInfo *m = k ? il::find_method(k, "get_unityVersion", 0) : nullptr;
+  const MethodInfo *m = k ? il::find_method(k, method, 0) : nullptr;
   Il2CppObject *ret = nullptr;
   bool ok = m != nullptr && il::invoke(m, nullptr, nullptr, &ret) && ret != nullptr;
   std::string v = ok ? il::to_utf8(reinterpret_cast<Il2CppString *>(ret)) : std::string();
-  LOGI("selftest: Application.unityVersion = \"%s\" (expect 6000.3.23f1)", v.c_str());
-  report(ok && v == "6000.3.23f1", "invoke Application::get_unityVersion", v.c_str());
+  LOGI("selftest: Application.%s = \"%s\" (expect %s)", method, v.c_str(), expect);
+  std::string name = std::string("invoke Application::") + method;
+  report(ok && v == expect, name.c_str(), v.c_str());
 }
 
-void game_specific_checks(Il2CppClass * /*simulation*/) {
-  // ---- GAME-SPECIFIC CHECKS GO HERE (pending scout report) ----
-  // e.g. field_offset(Simulation, cash/lives), read via read_field<double>,
-  //      a singleton's static field via find_field + static_get<void *>.
+// PASS if the instance field resolves, is non-static and sits past the object header.
+void check_offset(const char *ns, const char *klass, const char *field) {
+  Il2CppClass *k = il::find_class(ns, klass);
+  std::optional<size_t> off = k ? il::field_offset(k, field) : std::nullopt;
+  if (off) {
+    LOGI("selftest: offset %s.%s = 0x%zx", klass, field, *off);
+  } else {
+    LOGE("selftest: offset %s.%s = (unresolved)", klass, field);
+  }
+  char name[128];
+  snprintf(name, sizeof name, "field_offset %s.%s", klass, field);
+  report(off.has_value() && *off >= 0x10, name);
 }
 
-void summary() { LOGI("selftest: done, %d passed, %d failed", g_pass, g_fail); }
+// InGame.instance is static: field_offset must refuse it.
+void check_offset_rejects_static(Il2CppClass *ingame) {
+  FieldInfo *f = ingame ? il::find_field(ingame, "instance") : nullptr;
+  bool is_static = f != nullptr && il::is_static(f);
+  bool rejected = is_static && !il::field_offset(ingame, "instance").has_value();
+  LOGI("selftest: offset InGame.instance rejected as static = %d", rejected ? 1 : 0);
+  report(rejected, "field_offset rejects static InGame.instance");
+}
+
+void game_specific_checks() {
+  constexpr const char *kSimNs = "Assets.Scripts.Simulation";
+  constexpr const char *kInGameNs = "Assets.Scripts.Unity.UI_New.InGame";
+  constexpr const char *kBridgeNs = "Assets.Scripts.Unity.Bridge";
+  // Simulation's health/shield/revives/cash-spent are a KonFuze wrapper struct: do not read raw.
+  for (const char *f : {"gameStarted", "gameLost", "sandbox", "lastSetHealth", "cachedTierCount"})
+    check_offset(kSimNs, "Simulation", f);
+  for (const char *f : {"bridge", "lastSetCash", "currentRoundId", "matchStarted"})
+    check_offset(kInGameNs, "InGame", f);
+  check_offset(kBridgeNs, "UnityToSimulation", "simulation");
+  check_offset_rejects_static(il::find_class(kInGameNs, "InGame"));
+  // TODO(1.2 typed hooks / 1.5 auto-started round): round-time checks on a live Simulation:
+  //   float  Simulation::get_Health()           (float return: needs a typed hook)
+  //   double Simulation::GetCash(int)           (double return, int arg)
+  //   int    Simulation::GetCurrentRound()
+}
+
+// Runs on our own thread, so it must never force class init (ClassInit::IfInited). Either a
+// successful read or a clean "not initialised" refusal is a PASS.
+void check_static_instance() {
+  Il2CppClass *k = il::find_class("Assets.Scripts.Unity.UI_New.InGame", "InGame");
+  FieldInfo *f = k ? il::find_field(k, "instance") : nullptr;
+  bool inited = k != nullptr && il::api::il2cpp_class_is_inited != nullptr && il::api::il2cpp_class_is_inited(k);
+  std::optional<void *> p = f ? il::static_get<void *>(f, il::ClassInit::IfInited) : std::nullopt;
+  if (p) {
+    LOGI("selftest: InGame.instance read ok = %p (null expected at the menu)", *p);
+    report(true, "static_get<void*> InGame.instance (IfInited)", "read");
+  } else if (f != nullptr && !inited) {
+    LOGI("selftest: InGame.instance skipped: InGame not initialised");
+    report(true, "static_get<void*> InGame.instance (IfInited)", "skipped, not initialised");
+  } else {
+    report(false, "static_get<void*> InGame.instance (IfInited)", "failed unexpectedly");
+  }
+}
+
+// Counts since the previous summary, so each phase reports only its own results.
+void summary(const char *phase) {
+  static int last_pass = 0, last_fail = 0;
+  LOGI("selftest: %s done, %d passed, %d failed", phase, g_pass - last_pass, g_fail - last_fail);
+  last_pass = g_pass;
+  last_fail = g_fail;
+}
 
 }  // namespace
 
@@ -115,22 +182,27 @@ void run_selftest() {
   check_string_field();
   check_string_roundtrip();
   check_rw_field();
-  game_specific_checks(sim);
-  summary();
+  game_specific_checks();
+  summary("init");
 
   // Managed invoke is deferred: run it on its own attached thread after Unity has had time
   // to start, instead of inside the il2cpp_init hook.
   try {
     std::thread([] {
+      pthread_setname_np(pthread_self(), "zomg-selftest");
       std::this_thread::sleep_for(std::chrono::seconds(10));
       LOGI("selftest: deferred invoke check starting");
-      if (!il::attach_current_thread()) {
-        report(false, "attach_current_thread");
-        return;
+      {
+        il::ScopedAttach attach;  // detaches when this scope ends, before the thread exits
+        report(attach.ok(), "attach_current_thread");
+        if (!attach.ok()) return;
+        check_invoke_app_string("get_unityVersion", "6000.3.23f1");
+        check_invoke_app_string("get_version", "57.4");
+        check_invoke_app_string("get_identifier", "com.ninjakiwi.bloonstd6");
+        check_static_instance();
+        summary("deferred");
       }
-      report(true, "attach_current_thread");
-      check_invoke_unity_version();
-      summary();
+      LOGI("selftest: deferred thread detached");
     }).detach();
   } catch (...) {
     LOGE("selftest: could not start deferred thread");

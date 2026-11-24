@@ -16,6 +16,9 @@ set_target_properties(main_proxy PROPERTIES OUTPUT_NAME main)
 target_link_libraries(main_proxy log dl)
 target_link_options(main_proxy PRIVATE ${PAGE_FLAGS})
 
+# On-device IL2CPP self-test (selftest.cpp). ON for development; turn OFF for player builds (M7).
+option(ZOMG_SELFTEST "Build the on-device IL2CPP self-test" ON)
+
 # The mod itself.
 add_library(zomg SHARED
   zomg/zomg.cpp
@@ -24,6 +27,7 @@ add_library(zomg SHARED
   zomg/selftest.cpp)
 target_compile_options(zomg PRIVATE -Wall -Wextra)
 target_compile_features(zomg PRIVATE cxx_std_20)
+target_compile_definitions(zomg PRIVATE ZOMG_SELFTEST=$<BOOL:${ZOMG_SELFTEST}>)
 target_include_directories(zomg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/shadowhook/shadowhook/src/main/cpp/include)
 target_link_libraries(zomg shadowhook log)
 target_link_options(zomg PRIVATE ${PAGE_FLAGS})

@@ -2,7 +2,7 @@
 #pragma once
 
 #ifndef ZOMG_SELFTEST
-#define ZOMG_SELFTEST 1
+#define ZOMG_SELFTEST 0  // CMake option ZOMG_SELFTEST drives this
 #endif
 
 namespace zomg {
