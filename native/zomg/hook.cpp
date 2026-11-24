@@ -170,6 +170,12 @@ struct HfaAcc {
   bool mixed = false;
 };
 
+std::string hex_byte(int v) {
+  char b[16];
+  snprintf(b, sizeof b, "%02x", v & 0xff);
+  return b;
+}
+
 Walk walk_fields(Il2CppClass *k, int depth, HfaAcc &acc, std::string &why) {
   if (depth > 6) {
     why = "value type nesting too deep";
@@ -213,11 +219,40 @@ Walk walk_fields(Il2CppClass *k, int depth, HfaAcc &acc, std::string &why) {
       Walk w = walk_fields(fk, depth + 1, acc, why);
       if (w != Walk::Yes) return w;
     } else {
-      return Walk::No;  // integer, pointer, reference...
+      switch (et) {
+        case kBoolean: case kChar: case kI1: case kU1: case kI2: case kU2: case kI4: case kU4:
+        case kI8: case kU8: case kIntPtr: case kUIntPtr: case kPtr: case kFnPtr: case kString:
+        case kClass: case kObject: case kArray: case kSzArray:
+          return Walk::No;  // integer, pointer or reference: an x-register / memory member
+        default:  // VAR/MVAR placeholders, TYPEDBYREF, anything new: do not guess
+          why = "unrecognised field type 0x" + hex_byte(et) + " (fail closed)";
+          return Walk::Unknown;
+      }
     }
     if (acc.mixed) return Walk::No;
   }
   return Walk::Yes;
+}
+
+// End of the last instance field (relative to the unboxed start), max over fields. Only called for
+// types already classified as float/double-only, so every field is R4, R8 or a nested value type.
+bool instance_extent(Il2CppClass *k, int32_t &extent) {
+  if (api::il2cpp_field_get_offset == nullptr) return false;
+  extent = 0;
+  void *iter = nullptr;
+  while (FieldInfo *f = api::il2cpp_class_get_fields(k, &iter)) {
+    if (static_cast<uint32_t>(api::il2cpp_field_get_flags(f)) & kFieldStatic) continue;
+    const Il2CppType *ft = api::il2cpp_field_get_type(f);
+    int et = ft ? api::il2cpp_type_get_type(ft) : 0;
+    int32_t size = 0;
+    if (et == kR4) size = 4;
+    else if (et == kR8) size = 8;
+    else if (et == kValueType || et == kGenericInst) size = struct_size(api::il2cpp_class_from_type(ft));
+    if (size <= 0) return false;
+    int64_t end = static_cast<int64_t>(api::il2cpp_field_get_offset(f)) - kObjectHeader + size;
+    if (end > extent) extent = static_cast<int32_t>(end);
+  }
+  return extent > 0;
 }
 
 // false (with `why`) if the type cannot be classified; true with `out` set otherwise.
@@ -228,6 +263,15 @@ bool classify_hfa(Il2CppClass *k, Hfa &out, std::string &why) {
   out = {Elem::None, 0};
   if (w == Walk::Yes && !acc.mixed && acc.count >= 1 && acc.count <= 4) {
     out = {acc.elem, static_cast<uint8_t>(acc.count)};
+    // Fixed-size / padded structs: the fields must fill the whole value type, or the register
+    // class is not the plain HFA one.
+    int32_t extent = 0, total = 0;
+    if (!instance_extent(k, extent) || (total = struct_size(k)) <= 0 || extent != total) {
+      char b[96];
+      snprintf(b, sizeof b, "HFA field extent %d does not match value size %d", extent, total);
+      why = b;
+      return false;
+    }
   }
   return true;
 }

@@ -75,6 +75,32 @@ constexpr CppType simple(CK k, bool is_signed, uint16_t size) {
   return {k, is_signed, size, nullptr, {Elem::None, 0}};
 }
 
+// Compile-time check of a declared HFA against the C++ fields. `U` must be aggregate-initialisable
+// from exactly N values of type E (non-constant, so any narrowing -- int field from float, float
+// field from double -- is rejected) and from no more, and be exactly N*sizeof(E) bytes. Brace
+// elision lets nested arrays/structs of E count. A non-aggregate fails closed (false).
+template <size_t, class E>
+using Rep = E;
+template <class U, class E, size_t... I>
+constexpr bool init_from(std::index_sequence<I...>) {
+  return requires { U{std::declval<Rep<I, E>>()...}; };
+}
+template <class U, class E, size_t N>
+constexpr bool is_hfa_of() {
+  return sizeof(U) == N * sizeof(E) && init_from<U, E>(std::make_index_sequence<N>{}) &&
+         !init_from<U, E>(std::make_index_sequence<N + 1>{});
+}
+template <class U, class E>
+constexpr bool hfa_fields_match(uint8_t n) {
+  switch (n) {
+    case 1: return is_hfa_of<U, E, 1>();
+    case 2: return is_hfa_of<U, E, 2>();
+    case 3: return is_hfa_of<U, E, 3>();
+    case 4: return is_hfa_of<U, E, 4>();
+    default: return false;
+  }
+}
+
 template <class T>
 constexpr CppType describe() {
   using U = std::remove_cv_t<T>;
@@ -107,6 +133,19 @@ constexpr CppType describe() {
                            sizeof(U) == static_cast<size_t>(h.count) * (h.elem == Elem::Float ? 4 : 8)),
                     "kHfa inconsistent with sizeof: an HFA is 1-4 floats or doubles and nothing else; "
                     "use {Elem::None, 0} for non-HFA structs");
+      static_assert(h.elem == Elem::None ||
+                        (h.elem == Elem::Float ? hfa_fields_match<U, float>(h.count)
+                                               : hfa_fields_match<U, double>(h.count)),
+                    "kHfa does not match the C++ fields: an HFA struct must be an aggregate of exactly "
+                    "`count` floats (or doubles) with no other members, no padding and no narrowing "
+                    "(e.g. int fields or float fields in a Double HFA are rejected)");
+      static_assert(h.elem != Elem::None ||
+                        !(hfa_fields_match<U, float>(1) || hfa_fields_match<U, float>(2) ||
+                          hfa_fields_match<U, float>(3) || hfa_fields_match<U, float>(4) ||
+                          hfa_fields_match<U, double>(1) || hfa_fields_match<U, double>(2) ||
+                          hfa_fields_match<U, double>(3) || hfa_fields_match<U, double>(4)),
+                    "struct is 1-4 floats or doubles (an HFA, passed in v-registers) but declares "
+                    "kHfa{Elem::None, 0}; declare its real kHfa");
       return {CK::Struct, false, static_cast<uint16_t>(sizeof(U)), nm, h};
     } else {
       static_assert(dependent_false<T>,
