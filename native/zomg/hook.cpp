@@ -418,7 +418,7 @@ bool run(const Decl &d, const Target &t, const Options &o, bool do_hook) {
   // `logged`: the caller already logged the details.
   auto finish = [&](bool ok, const std::string &reason, bool logged = false) {
     if (!ok && !logged) {
-      if (o.expect_mismatch) LOGI("hook %s -> %s: refused (expected): %s", d.name, label.c_str(), reason.c_str());
+      if (o.expect_mismatch) LOGD("hook %s -> %s: refused (expected): %s", d.name, label.c_str(), reason.c_str());
       else LOGE("hook %s -> %s: SKIPPED: %s", d.name, label.c_str(), reason.c_str());
     }
     if (do_hook) {
@@ -454,9 +454,9 @@ bool run(const Decl &d, const Target &t, const Options &o, bool do_hook) {
   std::string act = actual_sig(m, instance);
   auto mismatch = [&](const std::string &what) {
     if (o.expect_mismatch) {
-      LOGI("hook %s: signature mismatch (expected): %s", d.name, what.c_str());
-      LOGI("hook %s:   declared %s", d.name, exp.c_str());
-      LOGI("hook %s:   game     %s", d.name, act.c_str());
+      LOGD("hook %s: signature mismatch (expected): %s", d.name, what.c_str());
+      LOGD("hook %s:   declared %s", d.name, exp.c_str());
+      LOGD("hook %s:   game     %s", d.name, act.c_str());
     } else {
       LOGE("hook %s: signature mismatch: %s", d.name, what.c_str());
       LOGE("hook %s:   declared %s", d.name, exp.c_str());
@@ -550,7 +550,7 @@ void log_summary() {
 void log_call_counts() {
   std::lock_guard<std::mutex> lock(registry().mutex);
   for (const Entry &e : registry().entries) {
-    if (e.installed && e.calls) LOGI("hooks: %s calls=%u", e.name.c_str(), e.calls->load(std::memory_order_relaxed));
+    if (e.installed && e.calls) LOGD("hooks: %s calls=%u", e.name.c_str(), e.calls->load(std::memory_order_relaxed));
   }
 }
 

@@ -38,4 +38,4 @@ adb install-multiple -r build/patched/base.apk build/patched/split_config.arm64_
 
 ## Known limits (fine for a spike)
 - ~~The generic forwarder and its 16 slots~~: replaced by typed hooks in M1.2 (`native/zomg/hook.h`, see `docs/il2cpp-layer.md`).
-- ShadowHook debug logging is on (`shadowhook_init(..., true)`).
+- ~~ShadowHook debug logging is on~~: opt-in via `debug.zomg.shdebug=1` since M1.3 (see `docs/il2cpp-layer.md`, Logging).

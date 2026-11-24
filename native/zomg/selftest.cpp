@@ -94,7 +94,7 @@ void check_invoke_app_string(const char *method, const char *expect) {
   Il2CppObject *ret = nullptr;
   bool ok = m != nullptr && il::invoke(m, nullptr, nullptr, &ret) && ret != nullptr;
   std::string v = ok ? il::to_utf8(reinterpret_cast<Il2CppString *>(ret)) : std::string();
-  LOGI("selftest: Application.%s = \"%s\" (expect %s)", method, v.c_str(), expect);
+  LOGD("selftest: Application.%s = \"%s\" (expect %s)", method, v.c_str(), expect);
   std::string name = std::string("invoke Application::") + method;
   report(ok && v == expect, name.c_str(), v.c_str());
 }
@@ -104,7 +104,7 @@ void check_offset(const char *ns, const char *klass, const char *field) {
   Il2CppClass *k = il::find_class(ns, klass);
   std::optional<size_t> off = k ? il::field_offset(k, field) : std::nullopt;
   if (off) {
-    LOGI("selftest: offset %s.%s = 0x%zx", klass, field, *off);
+    LOGD("selftest: offset %s.%s = 0x%zx", klass, field, *off);
   } else {
     LOGE("selftest: offset %s.%s = (unresolved)", klass, field);
   }
@@ -118,7 +118,7 @@ void check_offset_rejects_static(Il2CppClass *ingame) {
   FieldInfo *f = ingame ? il::find_field(ingame, "instance") : nullptr;
   bool is_static = f != nullptr && il::is_static(f);
   bool rejected = is_static && !il::field_offset(ingame, "instance").has_value();
-  LOGI("selftest: offset InGame.instance rejected as static = %d", rejected ? 1 : 0);
+  LOGD("selftest: offset InGame.instance rejected as static = %d", rejected ? 1 : 0);
   report(rejected, "field_offset rejects static InGame.instance");
 }
 
@@ -145,10 +145,10 @@ void check_static_instance() {
   bool inited = k != nullptr && il::api::il2cpp_class_is_inited != nullptr && il::api::il2cpp_class_is_inited(k);
   std::optional<void *> p = f ? il::static_get<void *>(f, il::ClassInit::IfInited) : std::nullopt;
   if (p) {
-    LOGI("selftest: InGame.instance read ok = %p (null expected at the menu)", *p);
+    LOGD("selftest: InGame.instance read ok = %p (null expected at the menu)", *p);
     report(true, "static_get<void*> InGame.instance (IfInited)", "read");
   } else if (f != nullptr && !inited) {
-    LOGI("selftest: InGame.instance skipped: InGame not initialised");
+    LOGD("selftest: InGame.instance skipped: InGame not initialised");
     report(true, "static_get<void*> InGame.instance (IfInited)", "skipped, not initialised");
   } else {
     report(false, "static_get<void*> InGame.instance (IfInited)", "failed unexpectedly");
@@ -168,7 +168,7 @@ void summary(const char *phase) {
 void selftest_report(bool ok, const char *name, const char *detail) {
   (ok ? g_pass : g_fail)++;
   if (ok) {
-    LOGI("selftest: PASS %s %s", name, detail);
+    LOGD("selftest: PASS %s %s", name, detail);
   } else {
     LOGE("selftest: FAIL %s %s", name, detail);
   }
@@ -193,7 +193,7 @@ void run_selftest() {
     std::thread([] {
       pthread_setname_np(pthread_self(), "zomg-selftest");
       std::this_thread::sleep_for(std::chrono::seconds(10));
-      LOGI("selftest: deferred invoke check starting");
+      LOGD("selftest: deferred invoke check starting");
       {
         il::ScopedAttach attach;  // detaches when this scope ends, before the thread exits
         report(attach.ok(), "attach_current_thread");
@@ -204,7 +204,7 @@ void run_selftest() {
         check_static_instance();
         summary("deferred");
       }
-      LOGI("selftest: deferred thread detached");
+      LOGD("selftest: deferred thread detached");
     }).detach();
   } catch (...) {
     LOGE("selftest: could not start deferred thread");

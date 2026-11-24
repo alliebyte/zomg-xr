@@ -31,6 +31,19 @@ Code: `native/zomg/il2cpp_api.{h,cpp}` (exports), `il2cpp_helpers.{h,cpp}` (help
 - **Threads we create:** attach with `ScopedAttach`, which detaches on exit, and name them `zomg-*`.
 - **Writing a reference field** needs a GC write barrier: use `write_ref_field`, not `write_field`.
 
+## Logging (`native/zomg/log.h`, M1.3)
+- Macros: `LOGV`, `LOGD`, `LOGI`, `LOGW`, `LOGE`, tag `zomg`.
+- **Compile floor:** CMake cache var `ZOMG_LOG_MIN_LEVEL` (V/D/I/W/E, default D). Calls below it compile out, and their arguments aren't evaluated, so never put side effects in a log argument. The value sticks in `build/cmake`'s cache: change it with `cmake -DZOMG_LOG_MIN_LEVEL=I build/cmake`. Player builds (M7) should use I.
+- **Runtime level:** default I. Read once at libzomg load from `debug.zomg.loglevel` (v|d|i|w|e). An unknown value logs a WARN and uses I.
+- **ShadowHook debug:** off by default. Set `debug.zomg.shdebug` to `1` to turn it on (this is `shadowhook_init`'s second argument).
+- Both properties are read once, so force-stop and relaunch after `adb shell setprop`. Reset them with `setprop <name> ""`.
+- One of the first `zomg` lines always shows the effective settings (only an invalid-level WARN can come before it): `log: level=I floor=D shadowhook_debug=0 (props: loglevel='', shdebug='')`.
+- **Level policy:**
+  - DEBUG: per-call output (hook fires, timed getters, `selftest: PASS`, lookup successes, expected refusals).
+  - INFO: one-line summaries (`hooks: N installed`, `selftest: init done`, il2cpp_init, install results).
+  - WARN/ERROR: anything that failed or was skipped.
+- **Tests that look for `PASS` or `fired` lines** must set `debug.zomg.loglevel d` first.
+
 ## Self-test
 - It's controlled by the CMake option `ZOMG_SELFTEST`, which is on during development. Lines start with `selftest:`.
 - There are two phases:
@@ -67,7 +80,7 @@ Declare the hook with the exact signature IL2CPP compiled: instance `Ret(Self*, 
 struct Simulation;  // opaque
 ZOMG_HOOK(SimGetCash, double, (Simulation * self, int32_t cashIndex, const MethodInfo *mi)) {
   double c = orig(self, cashIndex, mi);                  // typed original
-  if (log_now()) LOGI("GetCash(%d)=%.2f", cashIndex, c);  // first 5 calls, then every 600th
+  if (log_now()) LOGD("GetCash(%d)=%.2f", cashIndex, c);  // first 5 calls, then every 600th
   return c;
 }
 // static: ZOMG_STATIC_HOOK(Name, Ret, (Args..., const MethodInfo *mi))
@@ -98,7 +111,7 @@ zomg::hook::log_summary();  // "hooks: N installed, M skipped"
 - **Install from the `il2cpp_init` hook.** Installing later while another thread may run the target is unsafe: ShadowHook's 16-byte patch isn't atomic. (ShadowHook does store `orig` before patching, so a hook never runs with a null `orig`.)
 - **Managed exceptions** are C++ exceptions and unwind through hook bodies. Don't mark bodies `noexcept`, don't `catch(...)`, and hold no state that needs cleanup across `orig()`.
 - **Hooks that change values** must first check the match is offline single-player: the `Simulation` hooks also run in co-op and online modes.
-- **Self-test:** `native/zomg/hook_selftest.cpp` has signature controls, verified but never hooked: accepts for `get_Health` as float and `Int32.TryParse(String, out Int32)` with a pointer; expected rejects for wrong return type, static, extra parameter, struct size, HFA class, struct identity, HFA element type, and an out parameter declared by value. Results count toward `selftest: init done`. It also has a table of menu-time hooks, one per ABI shape, each logging `selftest: hook <name> fired arg=...`:
+- **Self-test:** `native/zomg/hook_selftest.cpp` has signature controls, verified but never hooked: accepts for `get_Health` as float and `Int32.TryParse(String, out Int32)` with a pointer; expected rejects for wrong return type, static, extra parameter, struct size, HFA class, struct identity, HFA element type, and an out parameter declared by value. Results count toward `selftest: init done`. It also has a table of menu-time hooks, one per ABI shape, each logging `selftest: hook <name> fired arg=...` at DEBUG (set `debug.zomg.loglevel d` to see them):
   - `MainMenu::Update()` (control and liveness probe: logs every 5 s with `calls=` while the menu is live)
   - `AudioFactory::UpdateDelayedTasks(Single)`
   - double returns: `NativeInputRuntime::get_currentTime()` (instance), `InputState::get_currentTime()` (static), `Time::get_realtimeSinceStartupAsDouble()` (static). They replaced `Time::get_timeAsDouble`, which never ran at the menu.

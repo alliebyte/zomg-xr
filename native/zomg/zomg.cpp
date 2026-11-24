@@ -26,36 +26,36 @@ struct Simulation;  // opaque: only ever handled by pointer
 // ---- Hooks on Assets.Scripts.Simulation.Simulation (read-only: log and pass through).
 // Signatures mirror what IL2CPP compiled: this, the managed parameters, hidden MethodInfo*.
 ZOMG_HOOK(SimRoundStart, void, (Simulation * self, int32_t round, const MethodInfo *mi)) {
-  LOGI("Simulation::RoundStart(%d)", round);
+  LOGD("Simulation::RoundStart(%d)", round);
   orig(self, round, mi);
 }
 
 ZOMG_HOOK(SimRoundEnd, void, (Simulation * self, int32_t round, int32_t highest, const MethodInfo *mi)) {
-  LOGI("Simulation::RoundEnd(round=%d, highestCompletedRound=%d)", round, highest);
+  LOGD("Simulation::RoundEnd(round=%d, highestCompletedRound=%d)", round, highest);
   orig(self, round, highest, mi);
 }
 
 ZOMG_HOOK(SimStartRound, void, (Simulation * self, const MethodInfo *mi)) {
-  LOGI("Simulation::StartRound()");
+  LOGD("Simulation::StartRound()");
   orig(self, mi);
 }
 
 // Getters that can run several times per frame: log the first calls, then at most one line per 2 s.
 ZOMG_HOOK(SimGetCurrentRound, int32_t, (Simulation * self, const MethodInfo *mi)) {
   int32_t r = orig(self, mi);
-  if (log_timed()) LOGI("Simulation::GetCurrentRound() = %d (call #%u)", r, calls());
+  if (log_timed()) LOGD("Simulation::GetCurrentRound() = %d (call #%u)", r, calls());
   return r;
 }
 
 ZOMG_HOOK(SimGetHealth, float, (Simulation * self, const MethodInfo *mi)) {
   float h = orig(self, mi);
-  if (log_timed()) LOGI("Simulation::get_Health() = %.2f (call #%u)", static_cast<double>(h), calls());
+  if (log_timed()) LOGD("Simulation::get_Health() = %.2f (call #%u)", static_cast<double>(h), calls());
   return h;
 }
 
 ZOMG_HOOK(SimGetCash, double, (Simulation * self, int32_t cashIndex, const MethodInfo *mi)) {
   double c = orig(self, cashIndex, mi);
-  if (log_timed()) LOGI("Simulation::GetCash(%d) = %.2f (call #%u)", cashIndex, c, calls());
+  if (log_timed()) LOGD("Simulation::GetCash(%d) = %.2f (call #%u)", cashIndex, c, calls());
   return c;
 }
 
@@ -89,8 +89,9 @@ int hooked_il2cpp_init(const char *domain_name) {
 }
 
 __attribute__((constructor)) void zomg_init() {
+  zomg::LogConfig cfg = zomg::log_init();
   LOGI("libzomg loaded");
-  int err = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, true);
+  int err = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, cfg.shadowhook_debug);
   if (err != 0) {
     LOGE("shadowhook_init failed: %s", shadowhook_to_errmsg(err));
     return;
