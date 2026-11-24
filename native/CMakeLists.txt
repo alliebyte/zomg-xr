@@ -17,7 +17,12 @@ target_link_libraries(main_proxy log dl)
 target_link_options(main_proxy PRIVATE ${PAGE_FLAGS})
 
 # The mod itself.
-add_library(zomg SHARED zomg/zomg.cpp)
+add_library(zomg SHARED
+  zomg/zomg.cpp
+  zomg/il2cpp_api.cpp
+  zomg/il2cpp_helpers.cpp
+  zomg/selftest.cpp)
+target_compile_options(zomg PRIVATE -Wall -Wextra)
 target_compile_features(zomg PRIVATE cxx_std_20)
 target_include_directories(zomg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/shadowhook/shadowhook/src/main/cpp/include)
 target_link_libraries(zomg shadowhook log)
