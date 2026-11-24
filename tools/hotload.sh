@@ -17,10 +17,18 @@ LIB="$ROOT/build/native/libzomg.so"
 DEST_DIR=/sdcard/Android/data/$PKG/files/zomg
 [ -f "$LIB" ] || { echo "missing $LIB; run tools/build_native.sh"; exit 1; }
 
+MODEL="$(adb shell getprop ro.product.model | tr -d '\r')"
+case "$MODEL" in
+  *Quest*) ;;
+  *) echo "device model '$MODEL' is not a Quest; check ANDROID_SERIAL"; exit 1 ;;
+esac
+
 adb shell "[ -d /sdcard/Android/data/$PKG/files ]" || { echo "app files dir missing: install and launch the game once first"; exit 1; }
 adb shell "mkdir -p $DEST_DIR"
 adb push "$LIB" "$DEST_DIR/libzomg.so"
 adb shell setprop debug.zomg.hotload 1
 adb shell am force-stop $PKG
 adb shell am start -n "$PKG/$ACTIVITY"
+echo "debug.zomg.hotload=$(adb shell getprop debug.zomg.hotload | tr -d '\r') (hot-loaded libzomg.so overrides the APK's until reverted)"
+echo "revert: adb -s \$ANDROID_SERIAL shell setprop debug.zomg.hotload 0"
 echo "launched; watch: adb -s \$ANDROID_SERIAL logcat -s zomg zomg-proxy"

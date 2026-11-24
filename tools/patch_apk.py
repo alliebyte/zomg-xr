@@ -101,6 +101,9 @@ def main() -> None:
         if not (args.mod_dir / built).exists():
             sys.exit(f"missing {args.mod_dir / built}; build the native code first")
 
+    if args.split_only and not (args.keys / "zomg-user.keystore").exists():
+        sys.exit("no existing signing key; run a full patch first")
+
     tools = build_tools()
     ks, pw = ensure_keystore(args.keys)
     work = args.out / "work"

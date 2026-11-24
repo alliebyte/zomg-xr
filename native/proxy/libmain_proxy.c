@@ -37,7 +37,13 @@ static void *hotload_zomg(void) {
   int cfd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
   ssize_t n = cfd >= 0 ? read(cfd, pkg, sizeof(pkg) - 1) : -1;
   if (cfd >= 0) close(cfd);
-  if (n <= 0 || pkg[0] == '\0' || strchr(pkg, '/') != NULL || strchr(pkg, ':') != NULL) {
+  int pkg_ok = n > 0 && pkg[0] != '\0';
+  for (const char *p = pkg; pkg_ok && *p != '\0'; p++) {
+    char c = *p;
+    if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_'))
+      pkg_ok = 0;
+  }
+  if (!pkg_ok) {
     LOGW("hotload: cannot determine package from /proc/self/cmdline; using bundled libzomg.so");
     return NULL;
   }
@@ -48,9 +54,15 @@ static void *hotload_zomg(void) {
   snprintf(dst, sizeof dst, "%s/libzomg.so", dir);
   snprintf(tmp, sizeof tmp, "%s.tmp", dst);
 
-  struct stat st;
-  if (stat(src, &st) != 0) {
+  int in = open(src, O_RDONLY | O_CLOEXEC);
+  if (in < 0) {
     LOGW("hotload: %s: %s; using bundled libzomg.so", src, strerror(errno));
+    return NULL;
+  }
+  struct stat st;
+  if (fstat(in, &st) != 0) {
+    LOGW("hotload: fstat %s: %s; using bundled libzomg.so", src, strerror(errno));
+    close(in);
     return NULL;
   }
   LOGI("hotload: source %s size=%lld mtime=%lld", src, (long long)st.st_size, (long long)st.st_mtime);
@@ -61,14 +73,10 @@ static void *hotload_zomg(void) {
   mkdir(parent, 0771);
   if (mkdir(dir, 0700) != 0 && errno != EEXIST) {
     LOGW("hotload: mkdir %s: %s; using bundled libzomg.so", dir, strerror(errno));
+    close(in);
     return NULL;
   }
 
-  int in = open(src, O_RDONLY | O_CLOEXEC);
-  if (in < 0) {
-    LOGW("hotload: open %s: %s; using bundled libzomg.so", src, strerror(errno));
-    return NULL;
-  }
   unlink(tmp);
   int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700);
   if (out < 0) {
@@ -76,7 +84,7 @@ static void *hotload_zomg(void) {
     close(in);
     return NULL;
   }
-  char buf[65536];
+  static char buf[65536];
   long long total = 0;
   int ok = 1;
   for (;;) {
@@ -93,10 +101,26 @@ static void *hotload_zomg(void) {
   }
   int copy_errno = errno;
   close(in);
-  if (close(out) != 0 && ok) { ok = 0; copy_errno = errno; }
-  if (!ok || total != (long long)st.st_size || rename(tmp, dst) != 0) {
-    LOGW("hotload: copy to %s failed (copied %lld of %lld, errno=%s); using bundled libzomg.so", dst, total,
-         (long long)st.st_size, strerror(copy_errno));
+  if (!ok) {
+    LOGW("hotload: read/write %s failed after %lld bytes: %s; using bundled libzomg.so", tmp, total,
+         strerror(copy_errno));
+    close(out);
+    unlink(tmp);
+    return NULL;
+  }
+  if (close(out) != 0) {
+    LOGW("hotload: close %s: %s; using bundled libzomg.so", tmp, strerror(errno));
+    unlink(tmp);
+    return NULL;
+  }
+  if (total != (long long)st.st_size) {
+    LOGW("hotload: short copy to %s (copied %lld of %lld bytes); using bundled libzomg.so", tmp, total,
+         (long long)st.st_size);
+    unlink(tmp);
+    return NULL;
+  }
+  if (rename(tmp, dst) != 0) {
+    LOGW("hotload: rename %s -> %s: %s; using bundled libzomg.so", tmp, dst, strerror(errno));
     unlink(tmp);
     return NULL;
   }
@@ -111,7 +135,8 @@ static void *hotload_zomg(void) {
     LOGW("hotload: dlopen %s failed: %s; using bundled libzomg.so", dst, dlerror());
     return NULL;
   }
-  LOGI("hotload: loaded %s (%lld bytes)", dst, total);
+  LOGW("hotload: loaded %s (%lld bytes) from %s; HOT-LOADED lib overrides the APK's (setprop debug.zomg.hotload 0 to revert)",
+       dst, total, src);
   return h;
 }
 #endif
