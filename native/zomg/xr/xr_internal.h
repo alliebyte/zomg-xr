@@ -130,6 +130,22 @@ void render_thread_tick(EGLDisplay dpy, EGLSurface surf, DrawFn draw, ReleaseFn 
 // True once XR has been disabled or stopped; the hook then only forwards to the original swap.
 bool xr_finished();
 
+// ---- Pbuffer stand-in for Unity's EGL window surface (xr_egl.cpp)
+// From early_init (probe and session modes). Reads debug.zomg.xr.pbuffer (auto|on|off, default auto) and
+// hooks libEGL's eglCreateWindowSurface/eglDestroySurface, acting only on calls made from libunity.so.
+// Any failure logs and leaves Unity's EGL calls untouched.
+void install_egl_surface_hooks();
+const char *pbuffer_mode_name();  // "auto", "on" or "off" (off also when the hooks failed)
+// True if `s` is a live pbuffer we handed Unity instead of a window surface. Any thread; cheap (one atomic
+// load) while there are none.
+bool is_substitute_surface(EGLSurface s);
+struct EglSurfaceCounts {
+  uint64_t unity_calls;  // eglCreateWindowSurface calls from libunity.so (proves Unity is on GLES)
+  uint64_t unity_failed;  // ... of which the original failed
+  uint64_t substituted;   // pbuffers handed out instead
+};
+EglSurfaceCounts egl_surface_counts();
+
 // ---- Probes (xr_probe.cpp)
 void run_probes_once();
 

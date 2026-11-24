@@ -439,11 +439,13 @@ bool create_session(EGLDisplay dpy, EGLSurface surf) {
   XrReferenceSpaceCreateInfo rci{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
   rci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
   rci.poseInReferenceSpace.orientation.w = 1.0f;
-  r = g_fn.xrCreateReferenceSpace(g.session, &rci, &g.space);
+  XrSpace space = XR_NULL_HANDLE;  // g.space only ever holds a handle the runtime actually returned
+  r = g_fn.xrCreateReferenceSpace(g.session, &rci, &space);
   if (XR_FAILED(r)) {
     disable("xrCreateReferenceSpace(LOCAL): %s", rs(r));
     return false;
   }
+  g.space = space;
 
   uint32_t nf = 0;
   r = g_fn.xrEnumerateSwapchainFormats(g.session, 0, &nf, nullptr);
@@ -731,33 +733,40 @@ bool xr_finished() {
 void render_thread_tick(EGLDisplay dpy, EGLSurface surf, DrawFn draw, ReleaseFn release, void *user,
                         FrameInfo *out) {
   int ph = g.phase.load(std::memory_order_acquire);
+  if (ph != kInstanceReady && ph != kSessionCreated) return;  // no XR or EGL call has been made
+  // Unity's binding, saved before any runtime call and checked on every exit below (the guard), including
+  // the create_session-failed and context-changed returns: Unity's own swap must run with the binding it had.
+  // Cheap: three eglGetCurrent* calls when nothing changed.
+  EglBinding eb;
+  eb.save();
+  struct RestoreOnExit {
+    const EglBinding &eb;
+    ~RestoreOnExit() {
+      if (eb.ensure("the XR tick")) return;
+      if (!xr_finished()) {
+        disable_leak("could not restore Unity's EGL binding after the XR tick (egl error 0x%x)", eglGetError());
+      } else {
+        LOGE("xr: could not restore Unity's EGL binding after XR teardown (egl error 0x%x)", eglGetError());
+      }
+    }
+  } restore{eb};
+
   if (ph == kInstanceReady) {
     g.release = release;
     g.release_user = user;
     if (!create_session(dpy, surf)) return;
     ph = kSessionCreated;
   }
-  if (ph != kSessionCreated) return;
   // Unity can recreate its context (e.g. after a pause); our session and swapchains are bound to the old
   // one, which may no longer exist. Leak rather than destroy them in Unity's new context.
   EGLContext cur = eglGetCurrentContext();
   if (cur != g.ctx) return disable_leak("Unity's EGL context changed (%p -> %p)", g.ctx, cur);
-  EglBinding eb;
-  eb.save();
   int64_t t0 = now_ns();
   bool go = pump_events();
   int64_t ev_ns = now_ns() - t0;
   if (go && g.running) {  // not running: IDLE/READY before begin, or STOPPING: no frame
     run_frame(draw, user, out);
     out->xr_work_ns += ev_ns;
-  }
-  // Cheap (three eglGetCurrent* calls): Unity's own swap must run with the binding it had.
-  if (!eb.ensure("the XR frame")) {
-    if (!xr_finished()) {
-      disable_leak("could not restore Unity's EGL binding after the XR frame (egl error 0x%x)", eglGetError());
-    } else {
-      LOGE("xr: could not restore Unity's EGL binding after XR teardown (egl error 0x%x)", eglGetError());
-    }
   }
 }
 

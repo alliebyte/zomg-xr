@@ -9,6 +9,9 @@
 //           red and the right eye blue, with a white square at a world point 1 m ahead of the start pose.
 // Optional: debug.zomg.xr.origswap=0 skips the game's own eglSwapBuffers (experiment: does the hidden
 // window's swap throttle the frame loop?). Default 1.
+// Optional: debug.zomg.xr.pbuffer=auto|on|off (default auto; probe and session modes). When libunity's
+// eglCreateWindowSurface fails (auto) or always (on), Unity gets a pbuffer of the window's size (else
+// debug.zomg.xr.pbuffer.size=WxH, default 1920x1080) and its swaps on it become no-ops. See xr_egl.cpp.
 // Any failure logs "xr: disabled: <reason>"; the game keeps running with the plain original swap.
 //
 // Compile gate: CMake option ZOMG_XR (default ON). OFF builds get the empty stubs below.
@@ -21,7 +24,8 @@
 namespace zomg::xr {
 #if ZOMG_XR
 // From libzomg's constructor, after shadowhook_init (Java main thread, inside the proxy's JNI_OnLoad).
-// Reads the gate; hooks eglSwapBuffers; in session mode also captures the JavaVM and UnityPlayer class.
+// Reads the gate; hooks eglSwapBuffers (and, unless debug.zomg.xr.pbuffer=off, eglCreateWindowSurface and
+// eglDestroySurface); in session mode also captures the JavaVM and UnityPlayer class.
 void early_init();
 // From the il2cpp_init hook (UnityMain thread), after the game hooks are installed. In session mode it
 // starts the zomg-xr thread that creates the OpenXR instance.

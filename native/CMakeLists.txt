@@ -66,14 +66,17 @@ if(ZOMG_DEV_AUTOROUND)
   target_sources(zomg PRIVATE zomg/autoround.cpp)
 endif()
 if(ZOMG_XR)
-  target_sources(zomg PRIVATE zomg/xr/xr_loader.cpp zomg/xr/xr_session.cpp zomg/xr/xr_spike_b.cpp zomg/xr/xr_probe.cpp)
+  target_sources(zomg PRIVATE zomg/xr/xr_loader.cpp zomg/xr/xr_session.cpp zomg/xr/xr_spike_b.cpp zomg/xr/xr_probe.cpp
+                              zomg/xr/xr_egl.cpp)
   # -isystem: the Khronos headers aren't ours to warn about.
   target_include_directories(zomg SYSTEM PRIVATE ${ZOMG_OPENXR_INCLUDE})
   # OpenXR C idiom `XrFoo x{XR_TYPE_FOO};` zero-fills `next` and the rest; don't warn about it.
   set_source_files_properties(zomg/xr/xr_loader.cpp zomg/xr/xr_session.cpp zomg/xr/xr_spike_b.cpp zomg/xr/xr_probe.cpp
+                              zomg/xr/xr_egl.cpp
                               PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
-  # libEGL/libGLESv3 are already in every app process (HWUI); libopenxr_loader.so is NOT linked.
-  target_link_libraries(zomg EGL GLESv3)
+  # libEGL/libGLESv3/libandroid are already in every app process (HWUI, the framework); libopenxr_loader.so is
+  # NOT linked. libandroid: ANativeWindow_getWidth/Height for the pbuffer stand-in's size (xr_egl.cpp).
+  target_link_libraries(zomg EGL GLESv3 android)
 endif()
 target_compile_options(zomg PRIVATE -Wall -Wextra)
 target_compile_features(zomg PRIVATE cxx_std_20)

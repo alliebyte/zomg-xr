@@ -88,10 +88,23 @@ void start_graphics_watchdog() {
         if (!g_swap_hooked) {
           LOGW("xr: graphics check skipped: the eglSwapBuffers hook is not installed");
         } else if (unity == 0) {
-          LOGW("xr: no UnityGfx eglSwapBuffers after %u s (other swaps=%llu); Unity is probably on Vulkan "
-               "(launch with -e unity -force-gles)%s",
-               kGraphicsCheckSecs, static_cast<unsigned long long>(other),
-               mode() == Mode::Session ? "; no OpenXR session can be created" : "");
+          const EglSurfaceCounts c = egl_surface_counts();
+          if (c.unity_calls > 0) {
+            // libunity asked EGL for a window surface, so it is on GLES; it just never presented a frame.
+            LOGW("xr: graphics check: Unity is on GLES (%llu eglCreateWindowSurface from libunity, %llu failed, "
+                 "%llu pbuffer stand-ins) but never swapped in %u s (other swaps=%llu). Its player loop is "
+                 "probably paused: activity stopped, screen off or headset doffed. Look for 'App backgrounded' "
+                 "and 'Timeout (2000 ms) while trying to pause the Unity Engine'%s",
+                 static_cast<unsigned long long>(c.unity_calls), static_cast<unsigned long long>(c.unity_failed),
+                 static_cast<unsigned long long>(c.substituted), kGraphicsCheckSecs,
+                 static_cast<unsigned long long>(other),
+                 mode() == Mode::Session ? "; no OpenXR session can be created" : "");
+          } else {
+            LOGW("xr: no UnityGfx eglSwapBuffers after %u s (other swaps=%llu) and no eglCreateWindowSurface from "
+                 "libunity (pbuffer hook %s); Unity is probably on Vulkan (launch with -e unity -force-gles)%s",
+                 kGraphicsCheckSecs, static_cast<unsigned long long>(other), pbuffer_mode_name(),
+                 mode() == Mode::Session ? "; no OpenXR session can be created" : "");
+          }
         } else {
           LOGI("xr: graphics check: %llu UnityGfx eglSwapBuffers in the first %u s (GLES)",
                static_cast<unsigned long long>(unity), kGraphicsCheckSecs);
@@ -311,6 +324,21 @@ void draw_eye(const EyeTarget &t, void *) {
   st.restore();
 }
 
+// ---- First Unity swap: what Unity renders into, and at what size. Render thread only, once.
+bool s_first_swap_logged = false;
+
+void log_first_swap(EGLDisplay dpy, EGLSurface surf, bool pbuffer) {
+  s_first_swap_logged = true;
+  EGLint w = -1, h = -1;
+  eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
+  eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
+  GLint vp[4] = {-1, -1, -1, -1};
+  glGetIntegerv(GL_VIEWPORT, vp);
+  LOGI("xr: graphics: first Unity swap: surface %p is a %s, %dx%d; GL viewport (%d,%d) %dx%d; swap %s", surf,
+       pbuffer ? "pbuffer stand-in" : "window surface", w, h, vp[0], vp[1], vp[2], vp[3],
+       pbuffer ? "skipped (no-op)" : "forwarded");
+}
+
 // ---- The hook.
 EGLBoolean hooked_swap(EGLDisplay dpy, EGLSurface surf) {
   auto orig = reinterpret_cast<SwapFn>(g_orig_swap);
@@ -320,14 +348,18 @@ EGLBoolean hooked_swap(EGLDisplay dpy, EGLSurface surf) {
     return orig(dpy, surf);
   }
   g_unity_swaps.fetch_add(1, std::memory_order_relaxed);
+  const bool pbuffer = is_substitute_surface(surf);
+  if (!s_first_swap_logged) log_first_swap(dpy, surf, pbuffer);
   FrameInfo fi;
   if (g_mode == Mode::Session && !xr_finished()) {
     render_thread_tick(dpy, surf, &draw_eye, &release_pattern, nullptr, &fi);
   }
   int64_t t0 = now_ns();
   EGLBoolean r = EGL_TRUE;
-  // origswap=0 skips the game's swap only on calls that ran an XR frame; loading and fallback swap as usual.
-  if (g_orig_swap_on || !fi.frame_done) r = orig(dpy, surf);
+  // A pbuffer stand-in has nothing to present (EGL: swapping a pbuffer has no effect), so its swap is a
+  // successful no-op. origswap=0 skips the game's swap only on calls that ran an XR frame; loading and
+  // fallback swap as usual.
+  if (!pbuffer && (g_orig_swap_on || !fi.frame_done)) r = orig(dpy, surf);
   record(fi, now_ns() - t0);
   return r;
 }
@@ -356,6 +388,7 @@ void early_init() {
   g_orig_swap_on = prop("debug.zomg.xr.origswap") != "0";
   LOGI("xr: enabled: mode=%s origswap=%d (debug.zomg.xr='%s')", g_mode == Mode::Session ? "session" : "probe",
        g_orig_swap_on ? 1 : 0, v.c_str());
+  install_egl_surface_hooks();  // independent of the swap hook; logs its own outcome
   if (g_mode == Mode::Session && !capture_jni_early()) {
     LOGE("xr: disabled: no JavaVM; probes and swap stats only");
     g_mode = Mode::Probe;
