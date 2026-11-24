@@ -14,7 +14,7 @@ Code: `native/zomg/il2cpp_api.{h,cpp}` (exports), `il2cpp_helpers.{h,cpp}` (help
   - the GC handle functions, `il2cpp_gchandle_*`.
 - `api::resolve()` splits the exports into two kinds:
   - **Required:** the spike's 12. If one is missing, game hooks are disabled and the game still starts.
-  - **Optional:** null if missing, so every caller has to check. On the Quest, all 34 were present (2026-11-23). `il2cpp_class_is_inited` is exported too.
+  - **Optional:** null if missing, so every caller has to check. On the Quest, all 44 were present (2026-11-23, after M1.2). `il2cpp_class_is_inited` is exported too.
 
 ## Rules for using the helpers
 - `find_class` caches only hits, and logs every miss.
@@ -105,6 +105,7 @@ zomg::hook::log_summary();  // "hooks: N installed, M skipped"
   - `Camera::get_projectionMatrix()→Matrix4x4` (x8 return)
   - `GameObject::SetActive(Boolean)`
   - `Object::set_name(String)`
+  - 2026-11-23 on the Quest: all 8 install and 7 fire at the menu with plausible values. `Time::get_timeAsDouble` never fired there. The init phase reports `37 passed`, and the optional exports `44/44`.
   - A row that installs but never logs `fired` may not have run, or IL2CPP's C++ may have inlined or identical-code-folded it into its callers.
 - Index tip: anchor queries as `'^Ns\.Type::Name\('` without `--type`. A `--type` regex with alternation can return "no matches".
 
