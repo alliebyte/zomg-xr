@@ -10,7 +10,7 @@ Target: BTD6 **v57.4** until the project is stable and feature-complete (M7). Ea
 
 ## M1: Hooking toolkit
 **Done when:** native-dev can hook any BTD6 method by name with a typed signature, and read or write fields, without hand-writing pointer code.
-- [ ] 1.1 IL2CPP helper layer: class, method and field lookup by name; field offsets; strings; static fields
+- [x] 1.1 IL2CPP helper layer: class, method and field lookup by name; field offsets; strings; static fields
 - [ ] 1.2 Typed hook helpers (template or macro) replacing the generic forwarder; float and value-type arguments supported
 - [ ] 1.3 Turn off ShadowHook debug logging by default; set mod log levels
 - [ ] 1.4 Faster iteration: reinstall only the split, or hot-load `libzomg` from app storage (investigate)
