@@ -66,7 +66,7 @@ Il2CppClass *find_class_impl(const char *image_name, const char *ns, const char 
     if (img == nullptr) continue;
     if (image_name != nullptr && !image_matches(img, image_name)) continue;
     if (Il2CppClass *k = api::il2cpp_class_from_name(img, ns, name)) {
-      LOGI("found %s.%s in %s", ns, name, api::il2cpp_image_get_name(img));
+      LOGD("found %s.%s in %s", ns, name, api::il2cpp_image_get_name(img));
       ClassCache &c = class_cache();
       std::lock_guard<std::mutex> lock(c.mutex);
       c.map[key] = k;

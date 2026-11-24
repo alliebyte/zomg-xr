@@ -53,12 +53,12 @@ constexpr uint32_t kLogCalls = 5;
 // Liveness probe: unlike the other rows it keeps logging (once per 5 s with the running call
 // count) while the main menu is live. Off the menu, or before it has loaded, silence is expected.
 ZOMG_HOOK(HookMenuUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
-  if (log_timed(kLogCalls, 5000)) LOGI("selftest: hook %s fired arg=- calls=%u", kName, calls());
+  if (log_timed(kLogCalls, 5000)) LOGD("selftest: hook %s fired arg=- calls=%u", kName, calls());
   orig(self, mi);
 }
 
 ZOMG_HOOK(HookFloatArg, void, (Il2CppObject * self, float delta, const MethodInfo *mi)) {
-  if (log_now(kLogCalls, 0)) LOGI("selftest: hook %s fired arg=%f", kName, static_cast<double>(delta));
+  if (log_now(kLogCalls, 0)) LOGD("selftest: hook %s fired arg=%f", kName, static_cast<double>(delta));
   orig(self, delta, mi);
 }
 
@@ -66,32 +66,32 @@ ZOMG_HOOK(HookFloatArg, void, (Il2CppObject * self, float delta, const MethodInf
 // firing with increasing seconds-since-startup values verifies the path.
 ZOMG_HOOK(HookDoubleRet, double, (Il2CppObject * self, const MethodInfo *mi)) {
   double r = orig(self, mi);
-  if (log_now(kLogCalls, 0)) LOGI("selftest: hook %s fired arg=- ret=%f", kName, r);
+  if (log_now(kLogCalls, 0)) LOGD("selftest: hook %s fired arg=- ret=%f", kName, r);
   return r;
 }
 
 ZOMG_STATIC_HOOK(HookDoubleRetStatic, double, (const MethodInfo *mi)) {
   double r = orig(mi);
-  if (log_now(kLogCalls, 0)) LOGI("selftest: hook %s fired arg=- ret=%f", kName, r);
+  if (log_now(kLogCalls, 0)) LOGD("selftest: hook %s fired arg=- ret=%f", kName, r);
   return r;
 }
 
 ZOMG_STATIC_HOOK(HookDoubleRetTime, double, (const MethodInfo *mi)) {
   double r = orig(mi);
-  if (log_now(kLogCalls, 0)) LOGI("selftest: hook %s fired arg=- ret=%f", kName, r);
+  if (log_now(kLogCalls, 0)) LOGD("selftest: hook %s fired arg=- ret=%f", kName, r);
   return r;
 }
 
 ZOMG_HOOK(HookVec2Arg, void, (Il2CppObject * self, Vector2 v, const MethodInfo *mi)) {
   if (log_now(kLogCalls, 0)) {
-    LOGI("selftest: hook %s fired arg=(%f, %f)", kName, static_cast<double>(v.x), static_cast<double>(v.y));
+    LOGD("selftest: hook %s fired arg=(%f, %f)", kName, static_cast<double>(v.x), static_cast<double>(v.y));
   }
   orig(self, v, mi);
 }
 
 ZOMG_HOOK(HookColorArg, void, (Il2CppObject * self, Color c, const MethodInfo *mi)) {
   if (log_now(kLogCalls, 0)) {
-    LOGI("selftest: hook %s fired arg=(%f, %f, %f, %f)", kName, static_cast<double>(c.r), static_cast<double>(c.g),
+    LOGD("selftest: hook %s fired arg=(%f, %f, %f, %f)", kName, static_cast<double>(c.r), static_cast<double>(c.g),
          static_cast<double>(c.b), static_cast<double>(c.a));
   }
   orig(self, c, mi);
@@ -101,7 +101,7 @@ ZOMG_HOOK(HookMatrixRet, Matrix4x4, (Il2CppObject * self, const MethodInfo *mi))
   Matrix4x4 r = orig(self, mi);
   if (log_now(kLogCalls, 0)) {
     // Diagonal of a projection matrix: m00, m11, m22, m33 (column-major: 0, 5, 10, 15).
-    LOGI("selftest: hook %s fired arg=- ret.diag=(%f, %f, %f, %f) m32=%f", kName, static_cast<double>(r.m[0]),
+    LOGD("selftest: hook %s fired arg=- ret.diag=(%f, %f, %f, %f) m32=%f", kName, static_cast<double>(r.m[0]),
          static_cast<double>(r.m[5]), static_cast<double>(r.m[10]), static_cast<double>(r.m[15]),
          static_cast<double>(r.m[11]));
   }
@@ -109,13 +109,13 @@ ZOMG_HOOK(HookMatrixRet, Matrix4x4, (Il2CppObject * self, const MethodInfo *mi))
 }
 
 ZOMG_HOOK(HookBoolArg, void, (Il2CppObject * self, bool value, const MethodInfo *mi)) {
-  if (log_now(kLogCalls, 0)) LOGI("selftest: hook %s fired arg=%d", kName, value ? 1 : 0);
+  if (log_now(kLogCalls, 0)) LOGD("selftest: hook %s fired arg=%d", kName, value ? 1 : 0);
   orig(self, value, mi);
 }
 
 ZOMG_HOOK(HookStringArg, void, (Il2CppObject * self, Il2CppString * s, const MethodInfo *mi)) {
   if (log_now(kLogCalls, 0)) {
-    LOGI("selftest: hook %s fired arg=\"%s\"", kName, zomg::il2cpp::to_utf8(s).c_str());
+    LOGD("selftest: hook %s fired arg=\"%s\"", kName, zomg::il2cpp::to_utf8(s).c_str());
   }
   orig(self, s, mi);
 }
@@ -239,7 +239,7 @@ void run_hook_selftest() {
       continue;
     }
     on++;
-    LOGI("selftest: hook table: installing %s", r.name);
+    LOGD("selftest: hook table: installing %s", r.name);
     char name[96];
     snprintf(name, sizeof name, "hook table install %s", r.name);
     selftest_report(r.install(), name);

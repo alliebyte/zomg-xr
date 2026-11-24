@@ -19,9 +19,25 @@ target_link_options(main_proxy PRIVATE ${PAGE_FLAGS})
 # On-device IL2CPP self-test (selftest.cpp). ON for development; turn OFF for player builds (M7).
 option(ZOMG_SELFTEST "Build the on-device IL2CPP self-test" ON)
 
+# Compile-time log floor: calls below it compile out. Runtime level is set by debug.zomg.loglevel.
+set(ZOMG_LOG_MIN_LEVEL "D" CACHE STRING "Lowest log level compiled in (V, D, I, W or E)")
+set_property(CACHE ZOMG_LOG_MIN_LEVEL PROPERTY STRINGS V D I W E)
+string(TOUPPER "${ZOMG_LOG_MIN_LEVEL}" ZOMG_LOG_MIN_LEVEL_UC)
+set(_zomg_levels V=2 D=3 I=4 W=5 E=6)
+set(ZOMG_LOG_MIN_LEVEL_NUM "")
+foreach(_pair IN LISTS _zomg_levels)
+  if(_pair MATCHES "^${ZOMG_LOG_MIN_LEVEL_UC}=([0-9])$")
+    set(ZOMG_LOG_MIN_LEVEL_NUM ${CMAKE_MATCH_1})
+  endif()
+endforeach()
+if(NOT ZOMG_LOG_MIN_LEVEL_NUM OR NOT ZOMG_LOG_MIN_LEVEL_UC MATCHES "^[VDIWE]$")
+  message(FATAL_ERROR "ZOMG_LOG_MIN_LEVEL must be one of V, D, I, W, E (got '${ZOMG_LOG_MIN_LEVEL}')")
+endif()
+
 # The mod itself.
 add_library(zomg SHARED
   zomg/zomg.cpp
+  zomg/log.cpp
   zomg/il2cpp_api.cpp
   zomg/il2cpp_helpers.cpp
   zomg/hook.cpp
@@ -29,7 +45,7 @@ add_library(zomg SHARED
   zomg/selftest.cpp)
 target_compile_options(zomg PRIVATE -Wall -Wextra)
 target_compile_features(zomg PRIVATE cxx_std_20)
-target_compile_definitions(zomg PRIVATE ZOMG_SELFTEST=$<BOOL:${ZOMG_SELFTEST}>)
+target_compile_definitions(zomg PRIVATE ZOMG_SELFTEST=$<BOOL:${ZOMG_SELFTEST}> ZOMG_LOG_MIN_LEVEL=${ZOMG_LOG_MIN_LEVEL_NUM})
 target_include_directories(zomg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/shadowhook/shadowhook/src/main/cpp/include)
 target_link_libraries(zomg shadowhook log)
 target_link_options(zomg PRIVATE ${PAGE_FLAGS})

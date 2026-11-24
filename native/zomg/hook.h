@@ -8,7 +8,7 @@
 //
 //   ZOMG_HOOK(SimGetHealth, float, (Simulation * self, const MethodInfo *mi)) {
 //     float h = orig(self, mi);                       // call the original
-//     if (log_now()) LOGI("health=%f", h);            // throttled: first 5 calls, then every 600th
+//     if (log_now()) LOGD("health=%f", h);            // throttled: first 5 calls, then every 600th
 //     return h;
 //   }
 //   zomg::hook::install<SimGetHealth>({"Assets.Scripts.Simulation", "Simulation", "get_Health", 0});
