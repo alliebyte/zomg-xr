@@ -39,6 +39,7 @@ Code: `native/zomg/il2cpp_api.{h,cpp}` (exports), `il2cpp_helpers.{h,cpp}` (help
 - 2026-11-23 on the Quest, v57.4: all checks pass. `Application` returned `unityVersion` = `6000.3.23f1`, `version` = `57.4` and `identifier` = `com.ninjakiwi.bloonstd6`.
 - Field offsets are logged at runtime only. Don't record them in docs; they change with each game version.
 - With the headset off, Unity's main thread stops about 9 s after launch: it uses no CPU and logs nothing. This happens with or without the mod, and is not a hang. Tests that need frames must have the headset worn, or use a pause override (investigate in 1.5).
+- **Capture logcat from before launch.** When frames aren't being displayed, the game floods `BufferQueueProducer: Waiting for available buffer`, and the logcat buffer then holds only about 70 s. A later `logcat -d` won't contain the startup `zomg` lines.
 - `debuggerd -b` needs root on the Quest. To check whether threads are progressing, sample `/proc/<pid>/task/*/stat`.
 
 ## Game API names (Assembly-CSharp)
