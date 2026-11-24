@@ -72,4 +72,34 @@ These are facts about the v39 *file format*, from the scout's own parser; Il2Cpp
   - To map a field's type index to its typedef, take the typedef with the largest by-value index ≤ the field's index.
   - This is wrong for generic instances and arrays.
 - **Runtime-only facts:** whether a field is static, and field offsets, aren't in the metadata. Get them at runtime.
-- **Unresolved:** the image table layout, which maps types to assemblies.
+- **Method entries (32 bytes):**
+  - return type: u16 at +6, plus a high bit in the u16 at +8 (type indices exceed 65535);
+  - parameter start: i32 at +14;
+  - flags: u16 at +24;
+  - parameter count: u16 at +30.
+- **Typedef entries (82 bytes):**
+  - flags: u32 at +22, followed by i32 field, method, event and property starts;
+  - token: at +78 (it restarts per image).
+- **Type table:** generic instances, arrays and pointers come before the first typedef entry. Any index below it is unresolved. From the first typedef on, each typedef is followed by its attribute and byref variants.
+- **Properties:** the getter and setter are method indices relative to the type's first method.
+- **Images (unresolved):**
+  - Image rows are 36 bytes. Their (start, count) pair covers custom-attribute ranges, not types.
+  - No typedef entry carries an image index.
+  - Type-to-assembly mapping needs another table or runtime `Il2CppImage` data.
+- **Method RVAs:** not indexed. They need `Il2CppCodeRegistration` and `Il2CppMetadataRegistration` parsing in `libil2cpp.so`.
+
+## Local name index (`tools/il2cpp_index.py`, M1.6)
+It builds a searchable index of every type, field, method and property in the game's metadata, with signatures and parameter names, in about 1.3 s. Output is about 128 MB under `input/<ver>/index/`, which git ignores; the tool refuses any other location. It doesn't include field offsets, images, generic arguments or RVAs.
+```bash
+python3 -I tools/il2cpp_index.py build input/btd6-57.4/data/il2cpp/Metadata/global-metadata.dat
+python3 -I tools/il2cpp_index.py query '::GetCash\(' --kind method --type Simulation
+python3 -I tools/il2cpp_index.py query 'instance' --kind field --type InGame --limit 20
+```
+- Line formats in `index.txt`:
+  - method: `Ns.Type::Name(T p) -> Ret [method]`, or `[method static]` for static methods
+  - field: `Ns.Type::name : T [field]`
+  - property: `Ns.Type::Name : T [property]`
+  - type: `Ns.Type : Parent [type]`
+- Nested types are written `Outer/Inner`, and unresolved types `?T<n>`.
+- `--type` matches a substring. Anchor the pattern with `^` when you need an exact type.
+- The index is derived from the user's game files, so it must never leave the machine. Don't paste bulk query output into shared places.
