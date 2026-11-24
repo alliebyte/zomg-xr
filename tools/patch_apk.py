@@ -31,6 +31,7 @@ Opt-in --immersive (off by default; without it the output is exactly as describe
 from __future__ import annotations
 
 import argparse
+import os
 import secrets
 import shutil
 import subprocess
@@ -55,20 +56,34 @@ def build_tools() -> Path:
     return versions[-1]
 
 
-def ensure_keystore(keys_dir: Path) -> tuple[Path, str]:
-    """A per-user signing key. It's a local test key, never a store/release key."""
+def run_tool(name: str, argv: list[str], **kw) -> None:
+    """Run a tool; on failure exit naming the tool and exit code only (argv may reference secrets' files)."""
+    try:
+        subprocess.run(argv, check=True, **kw)
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"{name} failed (exit code {e.returncode})")
+
+
+def ensure_keystore(keys_dir: Path) -> tuple[Path, Path]:
+    """A per-user signing key. It's a local test key, never a store/release key.
+
+    Returns (keystore, password file). The password is only ever passed to tools by file path,
+    never in argv, so it can't show up in `ps` or in error output.
+    """
     keys_dir.mkdir(parents=True, exist_ok=True)
     ks, pw_file = keys_dir / "zomg-user.keystore", keys_dir / "keystore.password"
     if not ks.exists():
-        pw = secrets.token_urlsafe(24)
-        pw_file.write_text(pw)
-        pw_file.chmod(0o600)
-        subprocess.run(
-            ["keytool", "-genkeypair", "-keystore", str(ks), "-alias", "zomg", "-keyalg", "RSA", "-keysize", "2048",
-             "-validity", "10000", "-storepass", pw, "-keypass", pw, "-dname", "CN=zomg-xr local build"],
-            check=True, capture_output=True)
+        # Created 0600 from the start; no trailing newline (both keytool and apksigner read the first line).
+        fd = os.open(pw_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(24))
+        pw_file.chmod(0o600)  # in case the file pre-existed with looser permissions
+        run_tool("keytool", [
+            "keytool", "-genkeypair", "-keystore", str(ks), "-alias", "zomg", "-keyalg", "RSA", "-keysize", "2048",
+            "-validity", "10000", "-storepass:file", str(pw_file), "-keypass:file", str(pw_file),
+            "-dname", "CN=zomg-xr local build"], capture_output=True)
         print(f"created signing key {ks}")
-    return ks, pw_file.read_text().strip()
+    return ks, pw_file
 
 
 def patch_split(src: Path, dst: Path, mod_dir: Path, extra_libs: dict[str, Path] | None = None) -> None:
@@ -119,15 +134,16 @@ def write_base_with_manifest(src: Path, dst: Path, manifest: bytes) -> None:
             zout.writestr(info, data, compress_type=info.compress_type)
 
 
-def sign(tools: Path, unsigned: Path, out: Path, ks: Path, pw: str, align: bool) -> None:
+def sign(tools: Path, unsigned: Path, out: Path, ks: Path, pw_file: Path, align: bool) -> None:
     if align:
         aligned = unsigned.with_suffix(".aligned.apk")
         subprocess.run([str(tools / "zipalign"), "-f", "-P", "16", "4", str(unsigned), str(aligned)], check=True)
         unsigned = aligned
     shutil.copyfile(unsigned, out)
-    subprocess.run([str(tools / "apksigner"), "sign", "--ks", str(ks), "--ks-key-alias", "zomg",
-                    "--ks-pass", f"pass:{pw}", "--key-pass", f"pass:{pw}", str(out)], check=True)
-    subprocess.run([str(tools / "apksigner"), "verify", str(out)], check=True)
+    run_tool("apksigner", [str(tools / "apksigner"), "sign", "--ks", str(ks), "--ks-key-alias", "zomg",
+                           "--ks-pass", f"file:{pw_file}", str(out)])  # key pass defaults to the keystore pass
+    # (don't also pass --key-pass file:<same file>: apksigner then reads a 2nd line and hits EOF)
+    run_tool("apksigner", [str(tools / "apksigner"), "verify", str(out)])
 
 
 def main() -> None:
@@ -171,20 +187,20 @@ def main() -> None:
         manifest = edit_base_manifest(args.apk_dir / "base.apk")
 
     tools = build_tools()
-    ks, pw = ensure_keystore(args.keys)
+    ks, pw_file = ensure_keystore(args.keys)
     with tempfile.TemporaryDirectory(prefix="zomg-patch-") as tmp:
         work = Path(tmp)
         results: dict[str, Path] = {}
         patch_split(args.apk_dir / SPLIT_NAME, work / SPLIT_NAME, args.mod_dir, extra_libs)
         results[SPLIT_NAME] = work / ("signed-" + SPLIT_NAME)
-        sign(tools, work / SPLIT_NAME, results[SPLIT_NAME], ks, pw, align=True)
+        sign(tools, work / SPLIT_NAME, results[SPLIT_NAME], ks, pw_file, align=True)
         if not args.split_only:
             results["base.apk"] = work / "signed-base.apk"
             if manifest is not None:
                 write_base_with_manifest(args.apk_dir / "base.apk", work / "base.apk", manifest[0])
-                sign(tools, work / "base.apk", results["base.apk"], ks, pw, align=True)
+                sign(tools, work / "base.apk", results["base.apk"], ks, pw_file, align=True)
             else:
-                sign(tools, args.apk_dir / "base.apk", results["base.apk"], ks, pw, align=False)
+                sign(tools, args.apk_dir / "base.apk", results["base.apk"], ks, pw_file, align=False)
         # Everything succeeded: publish.
         args.out.mkdir(parents=True, exist_ok=True)
         for name, path in results.items():
