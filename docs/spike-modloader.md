@@ -51,7 +51,7 @@ Measured on the Quest 3 on 2026-11-24. Times are wall clock and exclude the game
   - It aborts if `ro.product.model` isn't a Quest.
   - On the device, its only write is to the one pushed file.
 - **`--split-only` needs the existing key.** It needs the `keys/` keystore that signed the installed base, and refuses to create a new one.
-- **The `-p` install can report failure and still succeed.** It can print `Failure [INSTALL_FAILED_MEDIA_UNAVAILABLE … IncFS … errno 17]` followed by `Success`, with the split still applied. Verify by comparing the md5 of the `pm path` file with the local split, not by reading the output.
+- **The `-p` install can report failure and still succeed.** It can print `Failure [INSTALL_FAILED_MEDIA_UNAVAILABLE … IncFS … errno 17]` followed by `Success`, with the split still applied. A second run printed `INSTALL_FAILED_INSUFFICIENT_STORAGE … inherit existing install: Permission denied` and then `Success`, also applied. Verify by comparing the md5 of the `pm path` file with the local split, not by reading the output.
 - **No `run-as`.** The build is not debuggable, so the private copy can only be inspected through the proxy's logs.
 - **Player builds (M7)** must build with `ZOMG_DEV_HOTLOAD=OFF`. Check with `strings libmain.so | grep -ci "hotload\|sdcard"`, which must print `0`. The M7 patcher should enforce this.
 - **Live in-process reload isn't planned.** Unhooking ShadowHook trampolines and static state is hard, and reloading per launch is cheap.
