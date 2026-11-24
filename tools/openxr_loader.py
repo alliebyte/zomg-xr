@@ -13,6 +13,7 @@ Cache layout (build/cache/):
 from __future__ import annotations
 
 import hashlib
+import http.client
 import shutil
 import sys
 import urllib.request
@@ -79,17 +80,15 @@ def fetch(cache_dir: Path) -> Path:
         print(f"downloading {URL}")
         tmp = aar.with_suffix(".part")
         try:
-            with urllib.request.urlopen(URL, timeout=60) as r, tmp.open("wb") as f:
-                shutil.copyfileobj(r, f)
-        except OSError as e:
-            tmp.unlink(missing_ok=True)
-            raise LoaderError(f"could not download the OpenXR loader: {e}") from e
-        try:
+            try:
+                with urllib.request.urlopen(URL, timeout=60) as r, tmp.open("wb") as f:
+                    shutil.copyfileobj(r, f)
+            except (OSError, http.client.HTTPException) as e:
+                raise LoaderError(f"could not download the OpenXR loader: {e}") from e
             _check_aar(tmp)
-        except LoaderError:
-            tmp.unlink(missing_ok=True)
-            raise
-        tmp.replace(aar)
+            tmp.replace(aar)
+        finally:
+            tmp.unlink(missing_ok=True)  # no-op once moved into place
 
     staging = cache_dir / f"openxr-{VERSION}.tmp"
     shutil.rmtree(staging, ignore_errors=True)

@@ -9,22 +9,30 @@ Model
                    (checked by --selftest and by the patcher before it edits anything).
   Editing        Doc.set_attr / Doc.add_element / Doc.find_* helpers. Attribute names in the android
                    namespace need a resource ID in the map; Doc.string() inserts new mapped names at
-                   the end of the mapped prefix of the pool and remaps every string reference.
+                   their sorted position in the mapped prefix of the pool (the resource-ID map stays
+                   sorted, like aapt2's) and remaps every string reference. Plain strings only ever
+                   live outside that prefix.
                    New attributes are placed in resource-ID order, like aapt2 does.
 
 Not supported (raises AxmlError): UTF-8 pools, styled strings, unknown chunk types.
 
 Self-test (never writes anything):  python3 tools/axml.py --selftest path/to/base.apk
 Dump an element tree:               python3 tools/axml.py --dump path/to/base.apk
+                                    (the output comes from the user's game: never paste or commit it)
 """
 from __future__ import annotations
 
+import bisect
 import struct
 import sys
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Union
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling modules, also under python3 -I
+if __name__ == "__main__":
+    sys.modules.setdefault("axml", sys.modules["__main__"])  # so siblings' `import axml` reuse this module
 
 CHUNK_AXML = 0x0003
 CHUNK_STRINGPOOL = 0x0001
@@ -266,17 +274,21 @@ class Doc:
         """Index of `s`, adding it if needed. With res_id the string must sit in the resource-mapped
         prefix of the pool with exactly that ID (android attribute names)."""
         if res_id is None:
-            if s in self.strings:
-                return self.strings.index(s)
+            # Never hand out an index inside the mapped prefix: it would carry an android resource ID.
+            for i in range(len(self.resmap), len(self.strings)):
+                if self.strings[i] == s:
+                    return i
             self.strings.append(s)
             return len(self.strings) - 1
         for i, r in enumerate(self.resmap):
-            if r == res_id and self.strings[i] == s:
+            if r == res_id:
+                if self.strings[i] != s:
+                    raise AxmlError(f"resource ID 0x{res_id:08x} is already mapped to {self.strings[i]!r}, not {s!r}")
                 return i
-        at = len(self.resmap)
+        at = bisect.bisect_left(self.resmap, res_id)
         self._remap_from(at)
         self.strings.insert(at, s)
-        self.resmap.append(res_id)
+        self.resmap.insert(at, res_id)
         return at
 
     def _remap_from(self, at: int) -> None:
@@ -288,13 +300,15 @@ class Doc:
             for n in nodes:
                 if isinstance(n, Namespace):
                     n.prefix, n.uri = m(n.prefix), m(n.uri)
+                    n.comment, n.end_comment = m(n.comment), m(n.end_comment)
                     walk(n.children)
                 elif isinstance(n, Text):
-                    n.data = m(n.data)
+                    n.data, n.comment = m(n.data), m(n.comment)
                     if n.dtype == TYPE_STRING:
                         n.typed_data = m(n.typed_data)
                 else:
                     n.ns, n.name = m(n.ns), m(n.name)
+                    n.comment, n.end_comment = m(n.comment), m(n.end_comment)
                     for a in n.attrs:
                         a.ns, a.name, a.raw = m(a.ns), m(a.name), m(a.raw)
                         if a.dtype == TYPE_STRING:
@@ -459,9 +473,38 @@ def selftest(apk: Path) -> int:
                      if x.ns >= 0 and edited.strings[x.ns] == ANDROID_NS]
     check("every android attribute name sits in the resource map",
           all(x.name < len(edited.resmap) for _e, x in android_attrs))
+    check("edited resource-ID map is sorted", edited.resmap == sorted(edited.resmap))
+    check("original resource-ID map is sorted", doc.resmap == sorted(doc.resmap))
+    check("attributes stay in resource-ID order in every element",
+          all([edited.resmap[x.name] for x in e.attrs if x.name < len(edited.resmap)]
+              == sorted(edited.resmap[x.name] for x in e.attrs if x.name < len(edited.resmap))
+              for e in edited.iter_elements()))
     check("mapped names carry their android IDs",
           all(edited.resmap[x.name] == ANDROID_ATTR_IDS[edited.strings[x.name]]
               for _e, x in android_attrs if edited.strings[x.name] in ANDROID_ATTR_IDS))
+
+    # A plain (non-android) attribute must never reuse a name inside the mapped prefix.
+    d2 = Doc.parse(raw)
+    if d2.resmap:
+        mapped_name = d2.strings[0]
+        plain = d2.make_attr(mapped_name, "x", android=False)
+        check(f"non-android attr {mapped_name!r} is placed outside the mapped prefix",
+              plain.name >= len(d2.resmap) and plain.ns == -1)
+        check("plain string lookup stays outside the mapped prefix", d2.string(mapped_name) >= len(d2.resmap))
+        check("pool length unchanged for the mapped prefix", len(d2.resmap) == len(doc.resmap))
+
+    # Comment indices must follow the shift when a mapped name is inserted.
+    d3 = Doc.parse(raw)
+    last = len(d3.strings) - 1
+    r3 = d3.root()
+    r3.comment = r3.end_comment = last
+    d3.children[0].comment = d3.children[0].end_comment = last
+    before = d3.strings[last]
+    if "version" not in d3.strings[:len(d3.resmap)]:
+        d3.make_attr("version", 1)
+        check("comment indices are remapped on insert",
+              d3.strings[r3.comment] == before and d3.strings[r3.end_comment] == before
+              and d3.strings[d3.children[0].comment] == before and d3.strings[d3.children[0].end_comment] == before)
     print("selftest", "PASSED" if ok else "FAILED")
     return 0 if ok else 1
 
@@ -469,6 +512,7 @@ def selftest(apk: Path) -> int:
 def main() -> None:
     args = sys.argv[1:]
     if len(args) == 2 and args[0] in ("--selftest", "--dump"):
+        # --dump output comes from the user's game: do not paste it into issues, docs or commits.
         apk = Path(args[1])
         if args[0] == "--dump":
             print(Doc.parse(read_manifest(apk)).dump())

@@ -24,7 +24,7 @@ Opt-in --immersive (off by default; without it the output is exactly as describe
                                      focus-aware meta-data, headtracking feature, supportedDevices
                                      quest3|quest3s, OpenXR permissions and <queries>.
                                      Edited by tools/axml.py (own binary-AXML editor); resources.arsc and
-                                     every other entry are copied byte for byte, then the APK is zipaligned.
+                                     every other entry keep their contents unchanged, then the APK is zipaligned.
   Manifest changes need a full install (base + split); --split-only --immersive only adds the loader.
   Self-test of the editor: python3 tools/axml.py --selftest <path to base.apk>
 """
@@ -35,10 +35,12 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling modules, also under python3 -I
 LIB_DIR = "lib/arm64-v8a/"
 SPLIT_NAME = "split_config.arm64_v8a.apk"
 MOD_LIBS = {"libmain.so": "libmain.so", "libzomg.so": "libzomg.so", "libshadowhook.so": "libshadowhook.so",
@@ -90,28 +92,31 @@ def patch_split(src: Path, dst: Path, mod_dir: Path, extra_libs: dict[str, Path]
             zout.write(path, LIB_DIR + dest_name, compress_type=zipfile.ZIP_DEFLATED)
 
 
-def patch_base_manifest(src: Path, dst: Path) -> list[str]:
-    """Copy base.apk with only AndroidManifest.xml replaced by the immersive version."""
+def edit_base_manifest(src: Path) -> tuple[bytes, list[str]]:
+    """Parse and edit base.apk's manifest in memory. Writes nothing; exits on any problem."""
     import axml
     import immersive_manifest
 
     with zipfile.ZipFile(src) as zin:
         raw = zin.read("AndroidManifest.xml")
-        doc = axml.Doc.parse(raw)
-        if doc.serialize() != raw:
-            sys.exit("manifest editor does not round-trip this manifest byte for byte; refusing to edit it")
-        try:
-            notes = immersive_manifest.apply(doc)
-        except (immersive_manifest.AlreadyImmersive, immersive_manifest.ManifestMismatch) as e:
-            sys.exit(f"--immersive: {e}")
-        new = doc.serialize()
-        with zipfile.ZipFile(dst, "w") as zout:
-            for info in zin.infolist():
-                if info.filename.startswith("META-INF/") and info.filename.split(".")[-1] in ("SF", "RSA", "EC", "DSA", "MF"):
-                    continue
-                data = new if info.filename == "AndroidManifest.xml" else zin.read(info)
-                zout.writestr(info, data, compress_type=info.compress_type)
-    return notes
+    doc = axml.Doc.parse(raw)
+    if doc.serialize() != raw:
+        sys.exit("manifest editor does not round-trip this manifest byte for byte; refusing to edit it")
+    try:
+        notes = immersive_manifest.apply(doc)
+    except (immersive_manifest.AlreadyImmersive, immersive_manifest.ManifestMismatch) as e:
+        sys.exit(f"--immersive: {e}")
+    return doc.serialize(), notes
+
+
+def write_base_with_manifest(src: Path, dst: Path, manifest: bytes) -> None:
+    """Copy base.apk with only AndroidManifest.xml replaced."""
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
+        for info in zin.infolist():
+            if info.filename.startswith("META-INF/") and info.filename.split(".")[-1] in ("SF", "RSA", "EC", "DSA", "MF"):
+                continue
+            data = manifest if info.filename == "AndroidManifest.xml" else zin.read(info)
+            zout.writestr(info, data, compress_type=info.compress_type)
 
 
 def sign(tools: Path, unsigned: Path, out: Path, ks: Path, pw: str, align: bool) -> None:
@@ -159,24 +164,39 @@ def main() -> None:
         except openxr_loader.LoaderError as e:
             sys.exit(f"--immersive: {e}")
 
+    # Fallible work that needs nothing from --out comes first (manifest edit), then everything is built and
+    # signed in a temporary directory; --out is only written once all of it has succeeded.
+    manifest: tuple[bytes, list[str]] | None = None
+    if args.immersive and not args.split_only:
+        manifest = edit_base_manifest(args.apk_dir / "base.apk")
+
     tools = build_tools()
     ks, pw = ensure_keystore(args.keys)
-    work = args.out / "work"
-    work.mkdir(parents=True, exist_ok=True)
-
-    patch_split(args.apk_dir / SPLIT_NAME, work / SPLIT_NAME, args.mod_dir, extra_libs)
-    sign(tools, work / SPLIT_NAME, args.out / SPLIT_NAME, ks, pw, align=True)
-    if not args.split_only:
-        if args.immersive:
-            for note in patch_base_manifest(args.apk_dir / "base.apk", work / "base.apk"):
-                print(f"manifest: {note}")
-            sign(tools, work / "base.apk", args.out / "base.apk", ks, pw, align=True)
-        else:
-            sign(tools, args.apk_dir / "base.apk", args.out / "base.apk", ks, pw, align=False)
-    elif args.immersive:
+    with tempfile.TemporaryDirectory(prefix="zomg-patch-") as tmp:
+        work = Path(tmp)
+        results: dict[str, Path] = {}
+        patch_split(args.apk_dir / SPLIT_NAME, work / SPLIT_NAME, args.mod_dir, extra_libs)
+        results[SPLIT_NAME] = work / ("signed-" + SPLIT_NAME)
+        sign(tools, work / SPLIT_NAME, results[SPLIT_NAME], ks, pw, align=True)
+        if not args.split_only:
+            results["base.apk"] = work / "signed-base.apk"
+            if manifest is not None:
+                write_base_with_manifest(args.apk_dir / "base.apk", work / "base.apk", manifest[0])
+                sign(tools, work / "base.apk", results["base.apk"], ks, pw, align=True)
+            else:
+                sign(tools, args.apk_dir / "base.apk", results["base.apk"], ks, pw, align=False)
+        # Everything succeeded: publish.
+        args.out.mkdir(parents=True, exist_ok=True)
+        for name, path in results.items():
+            shutil.copyfile(path, args.out / name)
+            idsig = path.with_name(path.name + ".idsig")
+            if idsig.exists():
+                shutil.copyfile(idsig, args.out / (name + ".idsig"))
+    for note in manifest[1] if manifest else []:
+        print(f"manifest: {note}")
+    if args.split_only and args.immersive:
         print("note: --split-only --immersive added only the OpenXR loader; the manifest changes need a full "
               "install (run without --split-only, then install base.apk and the split together)")
-    shutil.rmtree(work)
     print(f"patched {'split only' if args.split_only else 'APKs'} written to {args.out}")
 
 

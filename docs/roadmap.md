@@ -19,7 +19,7 @@ Target: BTD6 **v57.4** until the project is stable and feature-complete (M7). Ea
 
 ## M2: XR bring-up
 **Done when:** BTD6 launches as an immersive app and shows the live game camera in stereo, tracking the user's head.
-- [ ] 2.1 Patcher: immersive manifest changes and Meta's OpenXR loader; the app launches in VR mode
+- [x] 2.1 Patcher: immersive manifest changes and Meta's OpenXR loader; the app launches in VR mode. Opt-in `--immersive`; Khronos loader 1.1.53; device logs `ImmersiveAppVr`; shows loading dots until 2.3
 - [ ] 2.2 ⚑ Choose the route: drive Unity's built-in XR display subsystem, or render eyes from our own OpenXR session
 - [ ] 2.3 OpenXR instance and session on the game's graphics context (GLES3 or Vulkan)
 - [ ] 2.4 Swapchains show a test pattern in both eyes

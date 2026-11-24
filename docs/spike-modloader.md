@@ -36,6 +36,7 @@ Measured on the Quest 3 on 2026-11-24. Times are wall clock and exclude the game
 | **Hot-load** (preferred) | `tools/build_native.sh && ANDROID_SERIAL=<quest> tools/hotload.sh` | ~0.5 s, no patch or install |
 
 - **Hot-load only replaces `libzomg.so`.** Changes to the proxy, ShadowHook or the manifest still need a split or full install.
+- **Manifest changes need a full install.** The manifest lives in `base.apk`, so `--split-only` and hot-load can't change it. `--split-only --immersive` only adds the OpenXR loader to the split.
 - **Gates.** Hot-load needs both:
   - the compile-time CMake option `ZOMG_DEV_HOTLOAD`. `build_native.sh` reads it from an env var and defaults it to ON.
   - the runtime property `debug.zomg.hotload=1`. `hotload.sh` sets it. It survives reinstalls and is cleared on reboot.

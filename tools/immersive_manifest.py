@@ -6,6 +6,10 @@ Later milestones (passthrough, anchors, hand tracking) add their edits here or i
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling modules, also under python3 -I
 import axml
 from axml import Doc, Element
 
@@ -25,6 +29,19 @@ class AlreadyImmersive(Exception):
 
 class ManifestMismatch(Exception):
     """The manifest isn't shaped the way we expect (different game version?)."""
+
+
+_ORIENTATIONS = {-1: "unspecified", 0: "landscape", 1: "portrait", 4: "sensor", 6: "sensorLandscape",
+                 10: "fullSensor", 11: "userLandscape", 12: "userPortrait", 13: "fullUser"}
+
+
+def _orientation(v: object) -> str:
+    if v is None:
+        return "(unset)"
+    if isinstance(v, int) and not isinstance(v, bool):
+        iv = v - (1 << 32) if v >= 1 << 31 else v
+        return f"{_ORIENTATIONS.get(iv, 'value')}({iv})"
+    return repr(v)
 
 
 def _android_name(doc: Doc, el: Element) -> str | None:
@@ -79,8 +96,9 @@ def apply(doc: Doc) -> list[str]:
         notes.append(f"launcher intent-filter: + category {cat}")
 
     # Activity.
+    old_so = doc.attr_value(act, "screenOrientation")
     doc.set_attr(act, "screenOrientation", SCREEN_ORIENTATION_LANDSCAPE)
-    notes.append("activity: screenOrientation userLandscape(11) -> landscape(0)")
+    notes.append(f"activity: screenOrientation {_orientation(old_so)} -> landscape(0)")
     doc.add_element(act, "meta-data", [("name", "com.oculus.vr.focusaware"), ("value", True)])
     notes.append("activity: + meta-data com.oculus.vr.focusaware=true")
 
