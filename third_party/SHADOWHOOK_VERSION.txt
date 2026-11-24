@@ -1,0 +1,1 @@
+Vendored from https://github.com/bytedance/android-inline-hook at 5a37217 (2026-11-10), MIT.
