@@ -13,6 +13,20 @@ What changes:
     lib/arm64-v8a/libshadowhook.so<- hooking library
     lib/arm64-v8a/libshadowhook_nothing.so <- ShadowHook self-check helper
   base.apk: unchanged contents, re-signed only.
+
+Opt-in --immersive (off by default; without it the output is exactly as described above):
+  split_config.arm64_v8a.apk
+    lib/arm64-v8a/libopenxr_loader.so <- Khronos OpenXR loader 1.1.53, downloaded at a pinned version,
+                                         SHA-256 checked, cached in build/cache/ (nothing is committed)
+  base.apk
+    AndroidManifest.xml           <- edited so the app launches as an immersive VR app on Quest 3:
+                                     VR + IMMERSIVE_HMD launcher categories, landscape orientation,
+                                     focus-aware meta-data, headtracking feature, supportedDevices
+                                     quest3|quest3s, OpenXR permissions and <queries>.
+                                     Edited by tools/axml.py (own binary-AXML editor); resources.arsc and
+                                     every other entry are copied byte for byte, then the APK is zipaligned.
+  Manifest changes need a full install (base + split); --split-only --immersive only adds the loader.
+  Self-test of the editor: python3 tools/axml.py --selftest <path to base.apk>
 """
 from __future__ import annotations
 
@@ -55,7 +69,7 @@ def ensure_keystore(keys_dir: Path) -> tuple[Path, str]:
     return ks, pw_file.read_text().strip()
 
 
-def patch_split(src: Path, dst: Path, mod_dir: Path) -> None:
+def patch_split(src: Path, dst: Path, mod_dir: Path, extra_libs: dict[str, Path] | None = None) -> None:
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
         names = set(zin.namelist())
         if LIB_DIR + "libmain_orig.so" in names:
@@ -70,6 +84,34 @@ def patch_split(src: Path, dst: Path, mod_dir: Path) -> None:
             zout.writestr(info, data, compress_type=info.compress_type)
         for dest_name, built in MOD_LIBS.items():
             zout.write(mod_dir / built, LIB_DIR + dest_name, compress_type=zipfile.ZIP_DEFLATED)
+        for dest_name, path in (extra_libs or {}).items():
+            if LIB_DIR + dest_name in names:
+                sys.exit(f"{src} already contains {dest_name}")
+            zout.write(path, LIB_DIR + dest_name, compress_type=zipfile.ZIP_DEFLATED)
+
+
+def patch_base_manifest(src: Path, dst: Path) -> list[str]:
+    """Copy base.apk with only AndroidManifest.xml replaced by the immersive version."""
+    import axml
+    import immersive_manifest
+
+    with zipfile.ZipFile(src) as zin:
+        raw = zin.read("AndroidManifest.xml")
+        doc = axml.Doc.parse(raw)
+        if doc.serialize() != raw:
+            sys.exit("manifest editor does not round-trip this manifest byte for byte; refusing to edit it")
+        try:
+            notes = immersive_manifest.apply(doc)
+        except (immersive_manifest.AlreadyImmersive, immersive_manifest.ManifestMismatch) as e:
+            sys.exit(f"--immersive: {e}")
+        new = doc.serialize()
+        with zipfile.ZipFile(dst, "w") as zout:
+            for info in zin.infolist():
+                if info.filename.startswith("META-INF/") and info.filename.split(".")[-1] in ("SF", "RSA", "EC", "DSA", "MF"):
+                    continue
+                data = new if info.filename == "AndroidManifest.xml" else zin.read(info)
+                zout.writestr(info, data, compress_type=info.compress_type)
+    return notes
 
 
 def sign(tools: Path, unsigned: Path, out: Path, ks: Path, pw: str, align: bool) -> None:
@@ -91,6 +133,11 @@ def main() -> None:
     ap.add_argument("--split-only", action="store_true",
                     help="only re-patch and re-sign the arm64 split (reuses the key); install with "
                          "adb install-multiple -r -p com.ninjakiwi.bloonstd6 build/patched/split_config.arm64_v8a.apk")
+    ap.add_argument("--immersive", action="store_true",
+                    help="opt-in: make the app launch as an immersive VR (OpenXR) app on Quest 3: edit the base "
+                         "manifest and add the pinned, SHA-256-checked Khronos OpenXR loader to the split "
+                         "(downloaded once into build/cache/). Manifest changes need a full install")
+    ap.add_argument("--cache", type=Path, default=ROOT / "build/cache", help="download cache for --immersive")
     ap.add_argument("--keys", type=Path, default=ROOT / "keys")
     args = ap.parse_args()
 
@@ -104,15 +151,31 @@ def main() -> None:
     if args.split_only and not (args.keys / "zomg-user.keystore").exists():
         sys.exit("no existing signing key; run a full patch first")
 
+    extra_libs: dict[str, Path] = {}
+    if args.immersive:
+        import openxr_loader
+        try:
+            extra_libs["libopenxr_loader.so"] = openxr_loader.fetch(args.cache) / "libopenxr_loader.so"
+        except openxr_loader.LoaderError as e:
+            sys.exit(f"--immersive: {e}")
+
     tools = build_tools()
     ks, pw = ensure_keystore(args.keys)
     work = args.out / "work"
     work.mkdir(parents=True, exist_ok=True)
 
-    patch_split(args.apk_dir / SPLIT_NAME, work / SPLIT_NAME, args.mod_dir)
+    patch_split(args.apk_dir / SPLIT_NAME, work / SPLIT_NAME, args.mod_dir, extra_libs)
     sign(tools, work / SPLIT_NAME, args.out / SPLIT_NAME, ks, pw, align=True)
     if not args.split_only:
-        sign(tools, args.apk_dir / "base.apk", args.out / "base.apk", ks, pw, align=False)
+        if args.immersive:
+            for note in patch_base_manifest(args.apk_dir / "base.apk", work / "base.apk"):
+                print(f"manifest: {note}")
+            sign(tools, work / "base.apk", args.out / "base.apk", ks, pw, align=True)
+        else:
+            sign(tools, args.apk_dir / "base.apk", args.out / "base.apk", ks, pw, align=False)
+    elif args.immersive:
+        print("note: --split-only --immersive added only the OpenXR loader; the manifest changes need a full "
+              "install (run without --split-only, then install base.apk and the split together)")
     shutil.rmtree(work)
     print(f"patched {'split only' if args.split_only else 'APKs'} written to {args.out}")
 

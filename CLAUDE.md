@@ -29,6 +29,7 @@ python3 tools/patch_apk.py input/btd6-57.4/apk
 adb install-multiple -r build/patched/base.apk build/patched/split_config.arm64_v8a.apk
 tools/push_assets.sh input/btd6-57.4/data     # only after a fresh install
 ```
+- `--immersive` (opt-in, M2.1) adds the VR manifest edits and the pinned OpenXR loader: `python3 tools/patch_apk.py --immersive input/btd6-57.4/apk`. Manifest changes need the full `install-multiple`, not `--split-only`.
 - For libzomg-only changes after one install, use `tools/build_native.sh && tools/hotload.sh` (needs `ANDROID_SERIAL`). Revert with `adb shell setprop debug.zomg.hotload 0`. See `docs/spike-modloader.md`, Fast loops.
 - The Quest is the only test device. Find its serial with `adb devices -l` (`model:Quest_3`) and set `ANDROID_SERIAL`. BlueStacks is also attached, so never run `adb` without a serial.
 - Mod logs use the tags `zomg`, `zomg-proxy` and `shadowhook_tag`.
