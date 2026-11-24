@@ -36,7 +36,11 @@ Code: `native/zomg/il2cpp_api.{h,cpp}` (exports), `il2cpp_helpers.{h,cpp}` (help
 - **Compile floor:** CMake cache var `ZOMG_LOG_MIN_LEVEL` (V/D/I/W/E, default D). Calls below it compile out, and their arguments aren't evaluated, so never put side effects in a log argument. The value sticks in `build/cmake`'s cache: change it with `cmake -DZOMG_LOG_MIN_LEVEL=I build/cmake`. Player builds (M7) should use I.
 - **Runtime level:** default I. Read once at libzomg load from `debug.zomg.loglevel` (v|d|i|w|e). An unknown value logs a WARN and uses I.
 - **ShadowHook debug:** off by default. Set `debug.zomg.shdebug` to `1` to turn it on (this is `shadowhook_init`'s second argument).
-- Both properties are read once, so force-stop and relaunch after `adb shell setprop`. Reset them with `setprop <name> ""`.
+- Both properties are read once, so force-stop and relaunch after `adb shell setprop`.
+- **Clearing a property:** `adb shell setprop NAME ""` does nothing, because adb drops the empty argument. Quote it for the device shell: `adb shell "setprop NAME ''"`.
+- Verified on the Quest (2026-11-24): the app *can* read `debug.*` properties under SELinux, and there was no `avc: denied` line.
+- At default settings ShadowHook logs exactly one line: its init line, at E, ending `debuggable: false`. With `shdebug=1` it logs about 300 lines.
+- A default run shows one E line, `field_offset: instance is static`. The self-test triggers it on purpose with its `InGame.instance` control. That's expected.
 - One of the first `zomg` lines always shows the effective settings (only an invalid-level WARN can come before it): `log: level=I floor=D shadowhook_debug=0 (props: loglevel='', shdebug='')`.
 - **Level policy:**
   - DEBUG: per-call output (hook fires, timed getters, `selftest: PASS`, lookup successes, expected refusals).
