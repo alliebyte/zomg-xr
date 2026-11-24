@@ -55,7 +55,11 @@ Code: `native/zomg/il2cpp_api.{h,cpp}` (exports), `il2cpp_helpers.{h,cpp}` (help
   - about 10 s later, on an attached thread: invoke and statics.
 - 2026-11-23 on the Quest, v57.4: all checks pass. `Application` returned `unityVersion` = `6000.3.23f1`, `version` = `57.4` and `identifier` = `com.ninjakiwi.bloonstd6`.
 - Field offsets are logged at runtime only. Don't record them in docs; they change with each game version.
-- With the headset off, Unity's main thread stops about 9 s after launch: it uses no CPU and logs nothing. This happens with or without the mod, and is not a hang. Tests that need frames must have the headset worn, or use a pause override (investigate in 1.5).
+- **Headset-off runs (corrected in M1.5).** The earlier "main thread stops about 9 s after launch" was not Unity pausing itself. Two other things block it:
+  - the Quest's Guardian "tracking too dark" dialog (`GUARDIAN_TRACKING_TOO_DARK_CONTINUE`) takes focus and pauses Unity (`Timeout (2000 ms) while trying to pause the Unity Engine`). If it appears before Unity starts, `il2cpp_init` never runs;
+  - the title screen waits for a tap on Start, so `MainMenu::Update` never runs.
+- **What works without the headset** (2026-11-24, run m1.5A6): send `prox_close`, set `debug.oculus.guardian_pause 1`, and set `debug.zomg.autoround 1` (see Auto-round driver). The full chain then runs to round 1 with no user. Undo afterwards with `automation_disable` and by clearing the property back to empty. Both are standing user-approved permissions in `.claude/agents/quest-tester.md`.
+- The `BufferQueueProducer: Waiting for available buffer` flood also happens while the game runs normally, worn or not. It doesn't mean the game is stalled.
 - Load time varies: in one run the menu hook fired 47 s after launch; in another it hadn't fired 100 s after launch while `UnityMain` was still busy. Capture for at least 2 min when a test needs the menu.
 - **Capture logcat from before launch.** When frames aren't being displayed, the game floods `BufferQueueProducer: Waiting for available buffer`, and the logcat buffer then holds only about 70 s. A later `logcat -d` won't contain the startup `zomg` lines.
 - `debuggerd -b` needs root on the Quest. To check whether threads are progressing, sample `/proc/<pid>/task/*/stat`.
@@ -77,6 +81,43 @@ Code: `native/zomg/il2cpp_api.{h,cpp}` (exports), `il2cpp_helpers.{h,cpp}` (help
 - **Engine:** `UnityEngine.Application` (UnityEngine.CoreModule) has static getters `get_unityVersion`, `get_version`, `get_identifier` and `get_productName`, all returning String.
 - **Float and double returns** come back in v0/d0. Typed hooks must declare the real return type (the signature check enforces it).
 - Confirmed single-overload instance methods (index): `RoundStart(Int32 spawnedRound)`, `RoundEnd(Int32 round, Int32 highestCompletedRound)`, `get_Health()→Single`, `GetCash(Int32 cashIndex)→Double`, `GetCurrentRound()→Int32`.
+- **Runtime values (Easy/Standard, Monkey Meadow, 2026-11-24 on device; HUD 200 lives, 650 cash, round 1/40):**
+  - `GetCash(-1)` = 650. The game calls it with index **-1** in single player. `GetCash(0)`, as invoked before commit 4835f87, threw NullReferenceException at match start (run m1.5A4).
+  - `GetCurrentRound()` is 0-based: it returns 0 while the HUD shows round 1. `GetEndRound()` = 39 for Easy (HUD "/40").
+  - `get_Health()` = 200. `get_MaxHealth()` = 5000: it's a cap, not the starting lives.
+  - After round 1 with no towers: health 180 (20 reds leaked), cash 751. `RoundEnd(round=0, highest=0)`.
+
+## Menu to match path (M1.5, confirmed on device)
+1. **Title screen:** `Assets.Scripts.Unity.Scenes.TitleScreen` (a `GenericAnimatedScene`, no static instance).
+   - The Start button handler is `OnPlayButtonClicked()`, confirmed: it is followed by `TransitionToMainMenu()`, and MainMenu goes live about 3 s later.
+   - Ready when the base field `OpenAnimationFinished` is set, `playButtonClicked` is false, and `startButton` is interactable (`UnityEngine.UI.Selectable::get_interactable`).
+   - **Never call** `OnIvePlayedBeforeButtonClicked`, `ShowNewLiNKAccount`, `SetPlayerInfo` or `OnICloudButtonClicked`: they are LiNK/account flows.
+2. **Main menu:** `UI::instance` (static field). Call `InGameData::CreateNewInstance()` (static), then `get_Editable()`.
+   - `SetupNormalGame(String mapId, String[] monkeyTeam)` is an **instance** method; null is fine for `monkeyTeam`.
+   - Then set the `selectedMap`/`selectedDifficulty`/`selectedMode` Strings. `gameType`/`subGameType` are `Standard` = 0.
+   - Monkey Meadow's id is `Tutorial` (`ValidateMapId('Tutorial')` returns `'Tutorial'`). `DifficultyType::Easy` and `ModeType::Standard` are static String fields.
+3. **Load:** `UI::LoadGame(null, null, null, false, false)`. About 6 s later the game calls `UnityToSimulation::MatchReady(false)`, then `InGame::StartMatch(null, false)`, and `InGame.initialised`/`matchStarted` are set.
+4. **Start:** `InGame.bridge` (`UnityToSimulation`) → `StartRound()`, then `SetFastForward(true)`.
+- `ReadonlyInGameData` (`InGameData::get_CurrentGame()`) holds event- and online-linked fields that the safety gate requires to be empty, null or false. The gate also requires `gameType`/`subGameType` == Standard and `Simulation.sandbox` == false:
+  - `gameEventId`, `collectionEventBonusActive`;
+  - `dcModel`, `bossData`, `bossRushData`, `odysseyData`, `rogueData`, `questData`, `playerContentInfo`, `couchCoopData`, `frontierIngameData`;
+  - `selectedCoopMode`, `isHost`, `selectedCouchMode`.
+- Account/consent popups live on `Assets.Scripts.Unity.UI_New.Popups.PopupScreen`: `ShowLoginRequiredPopup`, `ShowLoginReminder`, `ShowAmazonKidsLoginPopup`, and the Arcade data and analytics consent popups. The driver gives up if any appears, and never dismisses one.
+- `il2cpp_runtime_invoke` takes `args[i]` as a pointer to the value for value-type parameters, so passing null for a value-type parameter crashes. Check unresolved parameter types at runtime first (`il2cpp_method_get_param`, `il2cpp_class_is_valuetype`).
+- `InGame::Update` doesn't run on the menu or while a match is loading. Deadlines must be checked from the menu hooks too.
+
+## Auto-round driver (`native/zomg/autoround.{h,cpp}`, M1.5, dev only)
+- **Gates:**
+  - build: CMake `ZOMG_DEV_AUTOROUND`, which is the env var of the same name in `build_native.sh` (default ON). OFF builds contain 0 `autoround` strings.
+  - runtime: `debug.zomg.autoround=1`, read once at load. Optional `debug.zomg.autoround.map` (default `Tutorial`) and `.difficulty` (default: `DifficultyType::Easy`). The mode is always Standard.
+- **States:** WaitTitle → WaitMenu → Loaded → Running → Done or GaveUp. Every lookup or invoke failure logs `autoround: gave up: …`, and the game keeps running.
+  - Delays: 2 s after the first title `Update`, 5 s after MainMenu goes live, 2 s after match ready.
+  - Deadlines: 120 s on the title screen, 60 s from the click to MainMenu, 120 s for `UI.instance`, and 120 s from LoadGame to the gate.
+  - After Done or GaveUp the driver never acts again.
+- **Safety:** it starts the round only after a fail-closed gate on `CurrentGame` has passed. It never calls a `Simulation` setter.
+- **Values:** it learns the cash index from the game's own `GetCash` calls (`note_cash`) and logs values every 5 s for 60 s. Cash is best-effort (`cash=?`).
+- **Hooks:** with `ZOMG_SELFTEST` on, it shares the self-test's `MainMenu::Update` hook (one hook per target). With it off, it installs its own. It also has log-only probes on the title, `ModeScreen.OnModeSelected`, `MapSelectScreen.LoadMap`, LoadGame, StartMatch, MatchReady and StartRound methods, plus the five `PopupScreen` tripwires.
+- All lines start with `autoround:` at INFO. Run at `debug.zomg.loglevel i` or `d`.
 
 ## Typed hooks (`native/zomg/hook.h`, M1.2)
 Declare the hook with the exact signature IL2CPP compiled: instance `Ret(Self*, Args..., const MethodInfo*)`, static `Ret(Args..., const MethodInfo*)`. Every compiled managed method, including UnityEngine icall wrappers, takes the trailing hidden `const MethodInfo*`; pass it through unchanged. The compiler then handles AAPCS64: floats/doubles in v-registers, HFAs in s-registers, large structs by reference and x8 returns.

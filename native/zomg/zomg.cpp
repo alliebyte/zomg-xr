@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "autoround.h"
 #include "hook.h"
 #include "il2cpp_api.h"
 #include "il2cpp_helpers.h"
@@ -32,6 +33,7 @@ ZOMG_HOOK(SimRoundStart, void, (Simulation * self, int32_t round, const MethodIn
 
 ZOMG_HOOK(SimRoundEnd, void, (Simulation * self, int32_t round, int32_t highest, const MethodInfo *mi)) {
   LOGD("Simulation::RoundEnd(round=%d, highestCompletedRound=%d)", round, highest);
+  zomg::autoround::on_round_end(reinterpret_cast<Il2CppObject *>(self), round, highest);  // dev-only, no-op by default
   orig(self, round, highest, mi);
 }
 
@@ -55,6 +57,7 @@ ZOMG_HOOK(SimGetHealth, float, (Simulation * self, const MethodInfo *mi)) {
 
 ZOMG_HOOK(SimGetCash, double, (Simulation * self, int32_t cashIndex, const MethodInfo *mi)) {
   double c = orig(self, cashIndex, mi);
+  zomg::autoround::note_cash(self, cashIndex, c);  // dev-only, no-op by default
   if (log_timed()) LOGD("Simulation::GetCash(%d) = %.2f (call #%u)", cashIndex, c, calls());
   return c;
 }
@@ -81,6 +84,7 @@ int hooked_il2cpp_init(const char *domain_name) {
   LOGI("il2cpp_init returned %d", r);
   if (zomg::il2cpp::api::resolve()) {
     install_game_hooks();
+    zomg::autoround::install_hooks();  // dev-only; before the self-test so it knows who hooks MainMenu::Update
     zomg::run_selftest();
   } else {
     LOGE("IL2CPP API incomplete: game hooks disabled, game continues unmodded");

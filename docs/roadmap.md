@@ -14,7 +14,7 @@ Target: BTD6 **v57.4** until the project is stable and feature-complete (M7). Ea
 - [x] 1.2 Typed hook helpers (template or macro) replacing the generic forwarder; float and value-type arguments supported. Signature-checked at install; float, double, HFA and x8-struct paths verified on device
 - [x] 1.3 Turn off ShadowHook debug logging by default; set mod log levels
 - [x] 1.4 Faster iteration: dev hot-load of `libzomg` (`tools/hotload.sh`, ~0.5 s, no reinstall); `--split-only` patch kept as a fallback
-- [ ] 1.5 A test hook that auto-starts a round, so device tests need the user less; then check `get_Health`/`GetCash`/`GetCurrentRound` hook values against the HUD
+- [x] 1.5 A test hook that auto-starts a round, so device tests need the user less; then check `get_Health`/`GetCash`/`GetCurrentRound` hook values against the HUD. Dev driver `debug.zomg.autoround=1`; runs headset-off with keep-awake and Guardian pause; values match the HUD
 - [x] 1.6 Local-only name index of the game's IL2CPP metadata (classes, methods, fields, properties, signatures) written under `input/`, so scouting is a lookup. Output never leaves the machine. Offsets are runtime-only; RVAs and images are not indexed yet
 
 ## M2: XR bring-up
