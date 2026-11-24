@@ -50,8 +50,10 @@ constexpr uint32_t kLogCalls = 5;
 
 // ---- Hooks (one per argument/return shape). Targets from the M1.2 scout; all should run at
 // the main menu. Pass-through only.
+// Liveness probe: unlike the other rows it keeps logging (once per 5 s with the running call
+// count) while the main menu is live. Off the menu, or before it has loaded, silence is expected.
 ZOMG_HOOK(HookMenuUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
-  if (log_now(kLogCalls, 0)) LOGI("selftest: hook %s fired arg=-", kName);
+  if (log_timed(kLogCalls, 5000)) LOGI("selftest: hook %s fired arg=- calls=%u", kName, calls());
   orig(self, mi);
 }
 
@@ -60,7 +62,21 @@ ZOMG_HOOK(HookFloatArg, void, (Il2CppObject * self, float delta, const MethodInf
   orig(self, delta, mi);
 }
 
-ZOMG_STATIC_HOOK(HookDoubleRet, double, (const MethodInfo *mi)) {
+// Double (d0) returns. Three targets because Time.get_timeAsDouble never ran at the menu; any one
+// firing with increasing seconds-since-startup values verifies the path.
+ZOMG_HOOK(HookDoubleRet, double, (Il2CppObject * self, const MethodInfo *mi)) {
+  double r = orig(self, mi);
+  if (log_now(kLogCalls, 0)) LOGI("selftest: hook %s fired arg=- ret=%f", kName, r);
+  return r;
+}
+
+ZOMG_STATIC_HOOK(HookDoubleRetStatic, double, (const MethodInfo *mi)) {
+  double r = orig(mi);
+  if (log_now(kLogCalls, 0)) LOGI("selftest: hook %s fired arg=- ret=%f", kName, r);
+  return r;
+}
+
+ZOMG_STATIC_HOOK(HookDoubleRetTime, double, (const MethodInfo *mi)) {
   double r = orig(mi);
   if (log_now(kLogCalls, 0)) LOGI("selftest: hook %s fired arg=- ret=%f", kName, r);
   return r;
@@ -118,7 +134,9 @@ const Row kRows[] = {
     // name           on    namespace                           class           method                  #params
     ROW(HookMenuUpdate, true, "Assets.Scripts.Unity.UI_New.Main", "MainMenu",     "Update",               0),
     ROW(HookFloatArg,   true, "Assets.Scripts.Unity.Audio",       "AudioFactory", "UpdateDelayedTasks",   1),
-    ROW(HookDoubleRet,  true, "UnityEngine",                      "Time",         "get_timeAsDouble",     0),
+    ROW(HookDoubleRet, true, "UnityEngine.InputSystem.LowLevel", "NativeInputRuntime", "get_currentTime", 0),
+    ROW(HookDoubleRetStatic, true, "UnityEngine.InputSystem.LowLevel", "InputState", "get_currentTime",   0),
+    ROW(HookDoubleRetTime, true, "UnityEngine",                    "Time",         "get_realtimeSinceStartupAsDouble", 0),
     ROW(HookVec2Arg,    true, "UnityEngine",                      "RectTransform", "set_anchoredPosition", 1),
     ROW(HookColorArg,   true, "UnityEngine.UI",                   "Graphic",      "set_color",            1),
     ROW(HookMatrixRet,  true, "UnityEngine",                      "Camera",       "get_projectionMatrix", 0),

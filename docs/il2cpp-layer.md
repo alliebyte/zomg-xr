@@ -39,6 +39,7 @@ Code: `native/zomg/il2cpp_api.{h,cpp}` (exports), `il2cpp_helpers.{h,cpp}` (help
 - 2026-11-23 on the Quest, v57.4: all checks pass. `Application` returned `unityVersion` = `6000.3.23f1`, `version` = `57.4` and `identifier` = `com.ninjakiwi.bloonstd6`.
 - Field offsets are logged at runtime only. Don't record them in docs; they change with each game version.
 - With the headset off, Unity's main thread stops about 9 s after launch: it uses no CPU and logs nothing. This happens with or without the mod, and is not a hang. Tests that need frames must have the headset worn, or use a pause override (investigate in 1.5).
+- Load time varies: in one run the menu hook fired 47 s after launch; in another it hadn't fired 100 s after launch while `UnityMain` was still busy. Capture for at least 2 min when a test needs the menu.
 - **Capture logcat from before launch.** When frames aren't being displayed, the game floods `BufferQueueProducer: Waiting for available buffer`, and the logcat buffer then holds only about 70 s. A later `logcat -d` won't contain the startup `zomg` lines.
 - `debuggerd -b` needs root on the Quest. To check whether threads are progressing, sample `/proc/<pid>/task/*/stat`.
 
@@ -87,7 +88,7 @@ zomg::hook::log_summary();  // "hooks: N installed, M skipped"
   - Fixed buffers and `[StructLayout(Size=N)]` structs are padded unions too. They are refused when N is larger than the fields, but not reliably detected when it's equal.
   - A struct with zero instance fields counts as non-HFA (IL2CPP gives it a byte of padding).
   - On the C++ side, `kHfa` is checked at compile time: an HFA must brace-initialise from exactly N floats or doubles with no narrowing, and a 1–4 float/double struct can't declare `{None, 0}`.
-  - Write HFA mirrors as plain structs of `float` or `double`. Arrays, nested float structs and float-only bases are fine. Unions, anonymous union members and members with converting constructors can still fool the compile-time check, so don't use them. Empty bases and `[[no_unique_address]]` members are refused even though they are real HFAs.
+  - Write HFA mirrors as plain structs of `float` or `double`. Arrays, nested float structs and float-only bases are fine. Unions, anonymous union members and members with converting constructors can still fool the compile-time check, or make the `{None, 0}` check wrongly reject a non-HFA (compile error only), so don't use them. Empty bases and `[[no_unique_address]]` members are refused even though they are real HFAs.
   - On the game side, unknown field types (generic placeholders, TYPEDBYREF) refuse the hook. IL2CPP fixed buffers (`<x>e__FixedBuffer`) are refused by the size and count checks.
 - **ABI by type (AAPCS64 rule):** Vector2, Vector3, Quaternion, Color, Rect are float HFAs (s0–s3). Matrix4x4 (64 B), Ray and Bounds (24 B) are not HFAs: passed by reference, returned via x8.
 - **`install()` refuses and logs** (tag `zomg`, game unaffected) on: class/method not found, ambiguous overload (also `params=-1` with several overloads), generic method, static/instance mismatch, param count, return/param type mismatch, struct identity/size/HFA mismatch, explicit-layout struct, null `methodPointer`, target already hooked, hook struct already used for another target (one target per hook struct), ShadowHook error. A mismatch logs the reason plus `declared <sig>` and `game <sig>`. It fails closed if any needed export is missing: `il2cpp_type_is_byref`, `il2cpp_class_is_enum`, a size export, `il2cpp_method_is_instance` or `_get_flags`, `il2cpp_class_enum_basetype` for enums, `il2cpp_class_is_valuetype` for generic instances, and for structs `il2cpp_class_get_flags`, `_get_fields`, `il2cpp_field_get_flags`, `_get_type`, `il2cpp_class_from_type`.
@@ -98,15 +99,16 @@ zomg::hook::log_summary();  // "hooks: N installed, M skipped"
 - **Managed exceptions** are C++ exceptions and unwind through hook bodies. Don't mark bodies `noexcept`, don't `catch(...)`, and hold no state that needs cleanup across `orig()`.
 - **Hooks that change values** must first check the match is offline single-player: the `Simulation` hooks also run in co-op and online modes.
 - **Self-test:** `native/zomg/hook_selftest.cpp` has signature controls, verified but never hooked: accepts for `get_Health` as float and `Int32.TryParse(String, out Int32)` with a pointer; expected rejects for wrong return type, static, extra parameter, struct size, HFA class, struct identity, HFA element type, and an out parameter declared by value. Results count toward `selftest: init done`. It also has a table of menu-time hooks, one per ABI shape, each logging `selftest: hook <name> fired arg=...`:
-  - `MainMenu::Update()` (control)
+  - `MainMenu::Update()` (control and liveness probe: logs every 5 s with `calls=` while the menu is live)
   - `AudioFactory::UpdateDelayedTasks(Single)`
-  - `Time::get_timeAsDouble()` (static, double return)
+  - double returns: `NativeInputRuntime::get_currentTime()` (instance), `InputState::get_currentTime()` (static), `Time::get_realtimeSinceStartupAsDouble()` (static). They replaced `Time::get_timeAsDouble`, which never ran at the menu.
   - `RectTransform::set_anchoredPosition(Vector2)`
   - `Graphic::set_color(Color)` (UnityEngine.UI)
   - `Camera::get_projectionMatrix()→Matrix4x4` (x8 return)
   - `GameObject::SetActive(Boolean)`
   - `Object::set_name(String)`
-  - 2026-11-23 on the Quest: all 8 install and 7 fire at the menu with plausible values. `Time::get_timeAsDouble` never fired there. The init phase reports `37 passed`, and the optional exports `44/44`.
+  - 2026-11-23 on the Quest (first 8-row table): all 8 install and 7 fire at the menu with plausible values. `Time::get_timeAsDouble` never fired there.
+  - 2026-11-23, 10-row table: `init done, 39 passed`, `16 installed`, optional exports `44/44`. Both input-system clocks fired within 4 s of launch, and their d0 returns track wall time exactly (Δret 5.3928 s over Δwall 5.393 s). `get_realtimeSinceStartupAsDouble` didn't fire.
   - A row that installs but never logs `fired` may not have run, or IL2CPP's C++ may have inlined or identical-code-folded it into its callers.
 - Index tip: anchor queries as `'^Ns\.Type::Name\('` without `--type`. A `--type` regex with alternation can return "no matches".
 
