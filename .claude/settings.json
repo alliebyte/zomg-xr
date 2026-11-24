@@ -34,5 +34,8 @@
       "Bash(git push --force:*)",
       "Bash(git push -f:*)"
     ]
+  },
+  "enabledPlugins": {
+    "meta-vr@meta-vr": false
   }
 }
