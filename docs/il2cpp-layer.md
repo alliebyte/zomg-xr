@@ -56,7 +56,55 @@ Code: `native/zomg/il2cpp_api.{h,cpp}` (exports), `il2cpp_helpers.{h,cpp}` (help
 - **Plain `Simulation` fields:** `gameStarted`, `gameLost`, `sandbox` (bool); `lastSetHealth` (float); `cachedTierCount` (int).
 - **Plain `InGame` fields:** `lastSetHealth`, `lastSetCash`, `lastSetRound`, `currentRoundId` (int); `matchStarted`, `matchWon`, `matchLost`, `initialised` (bool).
 - **Engine:** `UnityEngine.Application` (UnityEngine.CoreModule) has static getters `get_unityVersion`, `get_version`, `get_identifier` and `get_productName`, all returning String.
-- **Float and double returns** come back in v0/d0. Typed hooks (1.2) must declare the real return type.
+- **Float and double returns** come back in v0/d0. Typed hooks must declare the real return type (the signature check enforces it).
+- Confirmed single-overload instance methods (index): `RoundStart(Int32 spawnedRound)`, `RoundEnd(Int32 round, Int32 highestCompletedRound)`, `get_Health()→Single`, `GetCash(Int32 cashIndex)→Double`, `GetCurrentRound()→Int32`.
+
+## Typed hooks (`native/zomg/hook.h`, M1.2)
+Declare the hook with the exact signature IL2CPP compiled: instance `Ret(Self*, Args..., const MethodInfo*)`, static `Ret(Args..., const MethodInfo*)`. Every compiled managed method, including UnityEngine icall wrappers, takes the trailing hidden `const MethodInfo*`; pass it through unchanged. The compiler then handles AAPCS64: floats/doubles in v-registers, HFAs in s-registers, large structs by reference and x8 returns.
+```cpp
+struct Simulation;  // opaque
+ZOMG_HOOK(SimGetCash, double, (Simulation * self, int32_t cashIndex, const MethodInfo *mi)) {
+  double c = orig(self, cashIndex, mi);                  // typed original
+  if (log_now()) LOGI("GetCash(%d)=%.2f", cashIndex, c);  // first 5 calls, then every 600th
+  return c;
+}
+// static: ZOMG_STATIC_HOOK(Name, Ret, (Args..., const MethodInfo *mi))
+zomg::hook::install<SimGetCash>({"Assets.Scripts.Simulation", "Simulation", "GetCash", 1});
+// same-count overloads: Target{"Ns","Klass","Method",2}.types({"System.Int32", ""})   ("" = any)
+zomg::hook::log_summary();  // "hooks: N installed, M skipped"
+```
+- **Types:** `int32_t` etc. (width must match; sign ignored), `float`, `double`, `bool`, `char16_t`, pointers for every reference type (string, class, array) and for ref/out params. Enums map to their underlying type. No C++ references.
+- **Structs** must be trivially copyable and declare their identity and register class; omitting either is a compile error:
+  ```cpp
+  struct Vector2 {
+    static constexpr const char *kIl2cppName = "UnityEngine.Vector2";      // exact IL2CPP name
+    static constexpr zomg::hook::Hfa kHfa{zomg::hook::Elem::Float, 2};     // {Elem::None, 0} if not an HFA
+    float x, y;
+  };
+  ```
+  `install()` compares the name, then the size, then the HFA kind and count against a walk of the game type's instance fields (nested value types included). Explicit-layout value types are always refused: IL2CPP emits them as padded unions, so they are never HFAs. Known limits:
+  - Fixed buffers and `[StructLayout(Size=N)]` structs are padded unions too. They are refused when N is larger than the fields, but not reliably detected when it's equal.
+  - A struct with zero instance fields counts as non-HFA (IL2CPP gives it a byte of padding).
+  - On the C++ side only `sizeof` is checked against `kHfa`; the field types are trusted. Declare `float` fields for `Elem::Float`.
+- **ABI by type (AAPCS64 rule):** Vector2, Vector3, Quaternion, Color, Rect are float HFAs (s0–s3). Matrix4x4 (64 B), Ray and Bounds (24 B) are not HFAs: passed by reference, returned via x8.
+- **`install()` refuses and logs** (tag `zomg`, game unaffected) on: class/method not found, ambiguous overload (also `params=-1` with several overloads), generic method, static/instance mismatch, param count, return/param type mismatch, struct identity/size/HFA mismatch, explicit-layout struct, null `methodPointer`, target already hooked, hook struct already used for another target (one target per hook struct), ShadowHook error. A mismatch logs the reason plus `declared <sig>` and `game <sig>`. It fails closed if any needed export is missing: `il2cpp_type_is_byref`, `il2cpp_class_is_enum`, a size export, `il2cpp_method_is_instance` or `_get_flags`, `il2cpp_class_enum_basetype` for enums, `il2cpp_class_is_valuetype` for generic instances, and for structs `il2cpp_class_get_flags`, `_get_fields`, `il2cpp_field_get_flags`, `_get_type`, `il2cpp_class_from_type`.
+- `verify<H>()` runs the same checks without hooking. `Options::unchecked_types` skips only the type comparison and logs a WARN: last resort.
+- **Throttles:** `log_now(first=5, every=600)` counts calls; `log_timed(first=5, interval_ms=2000)` logs the first calls then at most once per interval. Use `log_timed` for anything that can run more than once a frame (the `Simulation` getters do).
+- `ZOMG_HOOK` goes at namespace scope; one hook struct per target (static storage). The macro injects `orig`, `calls`, `log_now`, `log_timed`, `stats` and `kName`; don't name a parameter after them.
+- **Install from the `il2cpp_init` hook.** Installing later while another thread may run the target is unsafe: ShadowHook's 16-byte patch isn't atomic. (ShadowHook does store `orig` before patching, so a hook never runs with a null `orig`.)
+- **Managed exceptions** are C++ exceptions and unwind through hook bodies. Don't mark bodies `noexcept`, don't `catch(...)`, and hold no state that needs cleanup across `orig()`.
+- **Hooks that change values** must first check the match is offline single-player: the `Simulation` hooks also run in co-op and online modes.
+- **Self-test:** `native/zomg/hook_selftest.cpp` has signature controls, verified but never hooked: accepts for `get_Health` as float and `Int32.TryParse(String, out Int32)` with a pointer; expected rejects for wrong return type, static, extra parameter, struct size, HFA class, struct identity, HFA element type, and an out parameter declared by value. Results count toward `selftest: init done`. It also has a table of menu-time hooks, one per ABI shape, each logging `selftest: hook <name> fired arg=...`:
+  - `MainMenu::Update()` (control)
+  - `AudioFactory::UpdateDelayedTasks(Single)`
+  - `Time::get_timeAsDouble()` (static, double return)
+  - `RectTransform::set_anchoredPosition(Vector2)`
+  - `Graphic::set_color(Color)` (UnityEngine.UI)
+  - `Camera::get_projectionMatrix()→Matrix4x4` (x8 return)
+  - `GameObject::SetActive(Boolean)`
+  - `Object::set_name(String)`
+  - A row that installs but never logs `fired` may not have run, or IL2CPP's C++ may have inlined or identical-code-folded it into its callers.
+- Index tip: anchor queries as `'^Ns\.Type::Name\('` without `--type`. A `--type` regex with alternation can return "no matches".
 
 ## Metadata (v39) notes for local tooling
 These are facts about the v39 *file format*, from the scout's own parser; Il2CppDumper and Cpp2IL handle v39 poorly. No game content is recorded here. Parsers and their output stay local (`input/` or a scratch dir), never in git.

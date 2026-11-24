@@ -37,6 +37,5 @@ adb install-multiple -r build/patched/base.apk build/patched/split_config.arm64_
 - `adb push` can't create nested folders under `Android/data/<pkg>`. Push a tar to `/data/local/tmp` and unpack it on the device instead.
 
 ## Known limits (fine for a spike)
-- The generic forwarder skips float, value-type and generic-instance arguments or returns, and methods with more than 6 parameters. Real hooks should use typed signatures.
-- There are 16 hook slots. Those all went to `Simulation`, so `InGame`'s round methods are listed but not hooked.
+- ~~The generic forwarder and its 16 slots~~: replaced by typed hooks in M1.2 (`native/zomg/hook.h`, see `docs/il2cpp-layer.md`).
 - ShadowHook debug logging is on (`shadowhook_init(..., true)`).
