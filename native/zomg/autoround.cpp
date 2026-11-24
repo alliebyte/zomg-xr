@@ -4,7 +4,15 @@
 // Standard match and starts round 1 with fast-forward, logging Simulation values so a test can compare
 // them with the HUD. Everything runs on the game thread from hooks; every lookup and invoke is checked,
 // and any failure logs and parks the driver ("gave up") while the game keeps running.
+// It starts one step earlier, on the title screen: it taps the title screen's Start button by invoking
+// TitleScreen::OnPlayButtonClicked once, then waits for MainMenu.
 // Log lines all start with "autoround:".
+//
+// FORBIDDEN, never call or dismiss from here: TitleScreen::OnIvePlayedBeforeButtonClicked, ShowNewLiNKAccount,
+// SetPlayerInfo, OnICloudButtonClicked, or anything else about login, accounts or consent (and no PopupScreen
+// login/consent popups). This driver is offline single-player only and never acts on account flows for the user.
+// The PopupScreen probes below are a tripwire: if one of those popups shows up, the driver gives up and leaves
+// the popup alone.
 #include "autoround.h"
 
 #if ZOMG_DEV_AUTOROUND
@@ -38,6 +46,12 @@ constexpr const char *kNsModels = "Assets.Scripts.Models";
 constexpr const char *kNsDifficulty = "Assets.Scripts.Models.Difficulty";
 constexpr const char *kNsSim = "Assets.Scripts.Simulation";
 
+constexpr const char *kNsScenes = "Assets.Scripts.Unity.Scenes";
+constexpr const char *kNsPopups = "Assets.Scripts.Unity.UI_New.Popups";
+
+constexpr int64_t kTitleDelayMs = 2000;    // title screen live this long before the click
+constexpr int64_t kTitleWaitMs = 120000;   // give up if the click conditions never hold this long
+constexpr int64_t kAfterClickMs = 60000;   // give up if MainMenu has not appeared this long after the click
 constexpr int64_t kMenuDelayMs = 5000;    // MainMenu live this long before we start
 constexpr int64_t kMatchDelayMs = 2000;   // match ready this long before StartRound
 constexpr int64_t kLogEveryMs = 5000;     // periodic Simulation log
@@ -51,7 +65,7 @@ constexpr const char *kNullRefs[] = {"dcModel",    "bossData",         "bossRush
                                      "frontierIngameData"};
 constexpr size_t kNumNullRefs = sizeof(kNullRefs) / sizeof(kNullRefs[0]);
 
-enum class State { Off, WaitMenu, Loaded, Running, Done, GaveUp };
+enum class State { Off, WaitTitle, WaitMenu, Loaded, Running, Done, GaveUp };
 
 struct Config {
   bool on = false;
@@ -78,10 +92,21 @@ struct Ctx {
   int32_t game_standard = 0, sub_standard = 0;
 };
 
+// TitleScreen lookups, resolved lazily on the first TitleScreen::Update (game thread).
+struct TitleCtx {
+  bool tried = false, ok = false;
+  size_t o_open = 0, o_clicked = 0, o_start = 0;
+  const MethodInfo *m_click = nullptr, *m_interactable = nullptr;
+};
+
 struct Driver {
   Config cfg;
   Ctx c;
+  TitleCtx t;
   State state = State::Off;
+  int64_t title_first_ms = 0;
+  bool clicked = false;  // one-shot: set before OnPlayButtonClicked is invoked (or seen from a manual tap)
+  int64_t click_ms = 0;
   int64_t menu_first_ms = 0;
   int64_t ui_wait_start_ms = 0;
   int64_t loaded_ms = 0;
@@ -110,6 +135,11 @@ std::string get_prop(const char *name) {
 void give_up(const char *why) {
   LOGE("autoround: gave up: %s", why);
   g.state = State::GaveUp;
+}
+
+bool driver_active() {
+  return g.state == State::WaitTitle || g.state == State::WaitMenu || g.state == State::Loaded ||
+         g.state == State::Running;
 }
 
 // ---- Small managed-call helpers (all null-check and log through il2cpp::invoke) ----
@@ -463,6 +493,68 @@ void monitor(Ctx &c, Il2CppObject *ingame, int64_t now) {
   }
 }
 
+// ---- Step 0: title screen -> tap Start ----
+bool resolve_title(TitleCtx &t) {
+  Il2CppClass *k = need_class(kNsScenes, "TitleScreen");
+  if (k == nullptr) return false;
+  t.m_click = need_method(k, "OnPlayButtonClicked", 0);
+  bool ok = t.m_click != nullptr && need_offset(k, "OpenAnimationFinished", &t.o_open) &&
+            need_offset(k, "playButtonClicked", &t.o_clicked) && need_offset(k, "startButton", &t.o_start);
+  // Optional: without it the other conditions have to do.
+  Il2CppClass *btn = il::find_class("UnityEngine.UI", "Button");
+  if (btn != nullptr) {
+    t.m_interactable = il::find_method(btn, "get_interactable", 0);
+    if (t.m_interactable == nullptr) t.m_interactable = il::find_method(btn, "IsInteractable", 0);
+  }
+  if (t.m_interactable == nullptr) LOGW("autoround: Button interactable getter not found; not checking it");
+  return ok;
+}
+
+// -1 unknown, 0 false, 1 true
+int button_interactable(const TitleCtx &t, Il2CppObject *button) {
+  if (t.m_interactable == nullptr || button == nullptr) return -1;
+  Il2CppObject *r = nullptr;
+  bool v = false;
+  if (!il::invoke(t.m_interactable, button, nullptr, &r) || !unbox(r, &v)) return -1;
+  return v ? 1 : 0;
+}
+
+void drive_title(Il2CppObject *self) {
+  int64_t now = now_ms();
+  if (g.title_first_ms == 0) {
+    g.title_first_ms = now;
+    g.t.tried = true;
+    g.t.ok = resolve_title(g.t);
+    if (!g.t.ok) {
+      // Not fatal: a manual tap on Start still lets the driver continue from MainMenu.
+      LOGW("autoround: TitleScreen lookups failed; cannot tap Start, waiting for MainMenu");
+      g.state = State::WaitMenu;
+      return;
+    }
+    auto *btn = il::read_field<Il2CppObject *>(self, g.t.o_start);
+    LOGI("autoround: TitleScreen is live: OpenAnimationFinished=%d playButtonClicked=%d startButton=%s interactable=%d",
+         il::read_field<bool>(self, g.t.o_open) ? 1 : 0, il::read_field<bool>(self, g.t.o_clicked) ? 1 : 0,
+         btn != nullptr ? "set" : "null", button_interactable(g.t, btn));
+    return;
+  }
+  if (!g.t.ok) return;
+  if (now - g.title_first_ms >= kTitleWaitMs) return give_up("title screen not ready");
+  if (now - g.title_first_ms < kTitleDelayMs) return;
+  if (!il::read_field<bool>(self, g.t.o_open) || il::read_field<bool>(self, g.t.o_clicked)) return;
+  auto *btn = il::read_field<Il2CppObject *>(self, g.t.o_start);
+  if (btn == nullptr) return;
+  int inter = button_interactable(g.t, btn);
+  if (inter == 0) return;
+  g.clicked = true;  // one-shot: set before the call
+  g.click_ms = now;
+  LOGI("autoround: tapping Start: OpenAnimationFinished=1 playButtonClicked=0 startButton=set interactable=%d "
+       "after %lld ms",
+       inter, static_cast<long long>(now - g.title_first_ms));
+  if (!il::invoke(g.t.m_click, self, nullptr)) return give_up("TitleScreen::OnPlayButtonClicked threw");
+  g.state = State::WaitMenu;
+  LOGI("autoround: OnPlayButtonClicked returned; waiting for MainMenu");
+}
+
 // ---- Hooks ----
 // Shares the menu hook with the self-test when that is built (never hook one target twice).
 ZOMG_HOOK(AutoMenuUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
@@ -533,10 +625,79 @@ ZOMG_HOOK(ProbeLoadMap, void, (Il2CppObject * self, Il2CppString *mapId, const M
   orig(self, mapId, mi);
 }
 
+ZOMG_HOOK(AutoTitleUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
+  orig(self, mi);
+  if (g.state == State::WaitMenu) {  // after the click, MainMenu must show up in time
+    if (g.clicked && g.menu_first_ms == 0 && g.click_ms != 0 && now_ms() - g.click_ms >= kAfterClickMs)
+      give_up("MainMenu did not appear within 60 s of the Start click");
+    return;
+  }
+  if (g.state != State::WaitTitle || self == nullptr) return;  // cheap exit
+  drive_title(self);
+}
+
+// Account/consent tripwire: log only, never dismiss. Fires only matter while the driver is active.
+void tripwire(const char *which) {
+  if (!driver_active()) return;
+  LOGW("autoround: WARN account/consent popup shown: PopupScreen.%s", which);
+  give_up("account/consent popup shown");
+}
+ZOMG_HOOK(TripLoginRequired, void, (Il2CppObject * self, const MethodInfo *mi)) {
+  tripwire("ShowLoginRequiredPopup");
+  orig(self, mi);
+}
+ZOMG_HOOK(TripLoginReminder, void, (Il2CppObject * self, const MethodInfo *mi)) {
+  tripwire("ShowLoginReminder");
+  orig(self, mi);
+}
+ZOMG_HOOK(TripAmazonKidsLogin, void, (Il2CppObject * self, const MethodInfo *mi)) {
+  tripwire("ShowAmazonKidsLoginPopup");
+  orig(self, mi);
+}
+// These two return a generic type (unresolved in the metadata). Declared as a pointer: install() refuses if the
+// game type turns out to be a value type, so it can never mis-forward a struct return.
+ZOMG_HOOK(TripArcadeData, Il2CppObject *, (Il2CppObject * self, const MethodInfo *mi)) {
+  tripwire("ShowArcadeDataConsentPopup");
+  return orig(self, mi);
+}
+ZOMG_HOOK(TripArcadeAnalytics, Il2CppObject *, (Il2CppObject * self, const MethodInfo *mi)) {
+  tripwire("ShowArcadeAnalyticsConsentPopup");
+  return orig(self, mi);
+}
+
+// Title identification probes: INFO once each, so a manual tap shows which method runs. Log only.
+// (Never act on OnIvePlayedBeforeButtonClicked: it is the account flow.)
+ZOMG_HOOK(ProbeTitlePlay, void, (Il2CppObject * self, const MethodInfo *mi)) {
+  if (calls() == 1) LOGI("autoround: probe TitleScreen.OnPlayButtonClicked");
+  if (g.state == State::WaitTitle && !g.clicked) {  // manual tap: start the after-click deadline
+    g.clicked = true;
+    g.click_ms = now_ms();
+    g.state = State::WaitMenu;
+    LOGI("autoround: Start tapped by hand; waiting for MainMenu");
+  }
+  orig(self, mi);
+}
+ZOMG_HOOK(ProbeTitleTransition, void, (Il2CppObject * self, const MethodInfo *mi)) {
+  if (calls() == 1) LOGI("autoround: probe TitleScreen.TransitionToMainMenu");
+  orig(self, mi);
+}
+ZOMG_HOOK(ProbeTitleSkipAnim, void, (Il2CppObject * self, const MethodInfo *mi)) {
+  if (calls() == 1) LOGI("autoround: probe TitleScreen.SkipTitleAnimClicked");
+  orig(self, mi);
+}
+ZOMG_HOOK(ProbeTitleIvePlayed, void, (Il2CppObject * self, const MethodInfo *mi)) {
+  if (calls() == 1) LOGI("autoround: probe TitleScreen.OnIvePlayedBeforeButtonClicked (log only)");
+  orig(self, mi);
+}
+ZOMG_HOOK(ProbeTitleStart, void, (Il2CppObject * self, const MethodInfo *mi)) {
+  if (calls() == 1) LOGI("autoround: probe TitleScreen.Start");
+  orig(self, mi);
+}
+
 }  // namespace
 
 void note_menu_hook(bool installed) {
-  if (g.state != State::WaitMenu) return;
+  if (g.state != State::WaitMenu && g.state != State::WaitTitle) return;
   if (!installed) {
     LOGW("autoround: the self-test MainMenu::Update row did not install; the driver cannot start");
     g.state = State::GaveUp;
@@ -547,6 +708,10 @@ void on_menu_update() {
   if (g.state == State::Loaded) {  // menu still up after LoadGame: enforce the deadline here too
     if (now_ms() - g.loaded_ms >= kLoadedMs) give_up("match did not start within 120 s");
     return;
+  }
+  if (g.state == State::WaitTitle) {  // the user tapped Start by hand (or the title hook missed it)
+    LOGI("autoround: MainMenu reached while waiting for the title screen");
+    g.state = State::WaitMenu;
   }
   if (g.state != State::WaitMenu) return;  // cheap exit; also covers the gate being off
   int64_t now = now_ms();
@@ -581,7 +746,7 @@ void install_hooks() {
   g.cfg.difficulty = get_prop("debug.zomg.autoround.difficulty");
   LOGI("autoround: enabled (map='%s' difficulty='%s' mode=Standard)", g.cfg.map.c_str(),
        g.cfg.difficulty.empty() ? "(game default Easy)" : g.cfg.difficulty.c_str());
-  g.state = State::WaitMenu;
+  g.state = State::WaitTitle;
 
   const char *menu_ns = "Assets.Scripts.Unity.UI_New.Main";
   // The self-test's MainMenu::Update hook calls on_menu_update(); install ours only without it.
@@ -592,6 +757,21 @@ void install_hooks() {
          match_ok ? 1 : 0);
     g.state = State::GaveUp;
   }
+  // The title hook is not essential: without it the driver waits for a manual tap and continues from MainMenu.
+  if (!hk::install<AutoTitleUpdate>({kNsScenes, "TitleScreen", "Update", 0}) && g.state == State::WaitTitle) {
+    LOGW("autoround: TitleScreen::Update hook not installed; tap Start by hand");
+    g.state = State::WaitMenu;
+  }
+  hk::install<ProbeTitlePlay>({kNsScenes, "TitleScreen", "OnPlayButtonClicked", 0});
+  hk::install<ProbeTitleTransition>({kNsScenes, "TitleScreen", "TransitionToMainMenu", 0});
+  hk::install<ProbeTitleSkipAnim>({kNsScenes, "TitleScreen", "SkipTitleAnimClicked", 0});
+  hk::install<ProbeTitleIvePlayed>({kNsScenes, "TitleScreen", "OnIvePlayedBeforeButtonClicked", 0});
+  hk::install<ProbeTitleStart>({kNsScenes, "TitleScreen", "Start", 0});
+  hk::install<TripLoginRequired>({kNsPopups, "PopupScreen", "ShowLoginRequiredPopup", 0});
+  hk::install<TripLoginReminder>({kNsPopups, "PopupScreen", "ShowLoginReminder", 0});
+  hk::install<TripAmazonKidsLogin>({kNsPopups, "PopupScreen", "ShowAmazonKidsLoginPopup", 0});
+  hk::install<TripArcadeData>({kNsPopups, "PopupScreen", "ShowArcadeDataConsentPopup", 0});
+  hk::install<TripArcadeAnalytics>({kNsPopups, "PopupScreen", "ShowArcadeAnalyticsConsentPopup", 0});
   // Probes are independent: a failed one is logged by install() and skipped.
   hk::install<ProbeLoadGame>({kNsUiNew, "UI", "LoadGame", 5});
   hk::install<ProbeStartMatch>({kNsInGame, "InGame", "StartMatch", 2});
