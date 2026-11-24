@@ -1,0 +1,38 @@
+{
+  "agent": "maintainer",
+  "permissions": {
+    "allow": [
+      "Bash(./tools/build_native.sh)",
+      "Bash(tools/build_native.sh)",
+      "Bash(python3 tools/patch_apk.py:*)",
+      "Bash(tools/push_assets.sh:*)",
+      "Bash(adb devices:*)",
+      "Bash(adb logcat:*)",
+      "Bash(adb install-multiple -r:*)",
+      "Bash(adb shell pidof:*)",
+      "Bash(adb shell am force-stop:*)",
+      "Bash(adb shell am start:*)",
+      "Bash(adb shell dumpsys:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git branch:*)",
+      "Bash(git switch:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(git merge:*)"
+    ],
+    "ask": [
+      "Bash(adb uninstall:*)",
+      "Bash(adb shell pm clear:*)",
+      "Bash(adb shell rm:*)",
+      "Bash(git push:*)",
+      "Bash(gh pr merge:*)"
+    ],
+    "deny": [
+      "Read(./keys/**)",
+      "Bash(git push --force:*)",
+      "Bash(git push -f:*)"
+    ]
+  }
+}
