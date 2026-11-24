@@ -6,6 +6,8 @@
 //    (hook.h). Each is checked against the live method signature before it is patched.
 // 3. Each hook logs (throttled where it runs per frame), then passes the original result
 //    through unchanged.
+// 4. Dev XR spike (xr/xr.h), gated by debug.zomg.xr: an eglSwapBuffers hook, our own OpenXR session
+//    and read-only route-A probes.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +19,7 @@
 #include "log.h"
 #include "selftest.h"
 #include "shadowhook.h"
+#include "xr/xr.h"
 
 namespace {
 
@@ -89,6 +92,8 @@ int hooked_il2cpp_init(const char *domain_name) {
   } else {
     LOGE("IL2CPP API incomplete: game hooks disabled, game continues unmodded");
   }
+  // Dev XR spike; no-op unless debug.zomg.xr is set. The OpenXR session doesn't need the IL2CPP API.
+  zomg::xr::on_il2cpp_ready();
   return r;
 }
 
@@ -108,6 +113,11 @@ __attribute__((constructor)) void zomg_init() {
   } else {
     LOGI("il2cpp_init hook %s", e == SHADOWHOOK_ERRNO_PENDING ? "pending (libil2cpp not loaded yet)" : "installed");
   }
+  // Dev XR spike (M2.2): reads debug.zomg.xr; off by default. Unity's render thread doesn't exist yet, but
+  // HWUI's RenderThread may already be inside eglSwapBuffers while we patch it. ShadowHook handles that:
+  // its manual (third_party/shadowhook/doc/manual.md, known issues) says the patch write is atomic and that
+  // the concurrent-caller crash risk applies to 32-bit Thumb code only, not to arm64.
+  zomg::xr::early_init();
 }
 
 }  // namespace

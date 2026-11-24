@@ -23,6 +23,7 @@
 #include "hook.h"
 #include "il2cpp_helpers.h"
 #include "log.h"
+#include "xr/xr.h"
 
 namespace zomg {
 namespace {
@@ -58,6 +59,7 @@ ZOMG_HOOK(HookMenuUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
   if (log_timed(kLogCalls, 5000)) LOGD("selftest: hook %s fired arg=- calls=%u", kName, calls());
   orig(self, mi);
   zomg::autoround::on_menu_update();  // shares this hook (one hook per target); no-op unless the dev gate is on
+  zomg::xr::on_menu_update();         // XR route-A probes, once; no-op unless debug.zomg.xr is set
 }
 
 ZOMG_HOOK(HookFloatArg, void, (Il2CppObject * self, float delta, const MethodInfo *mi)) {
@@ -247,7 +249,10 @@ void run_hook_selftest() {
     snprintf(name, sizeof name, "hook table install %s", r.name);
     bool installed = r.install();
     selftest_report(installed, name);
-    if (strcmp(r.name, "HookMenuUpdate") == 0) zomg::autoround::note_menu_hook(installed);
+    if (strcmp(r.name, "HookMenuUpdate") == 0) {
+      zomg::autoround::note_menu_hook(installed);
+      zomg::xr::note_menu_hook(installed);
+    }
   }
   LOGI("selftest: hook table: %d enabled, %d disabled", on, off);
   hk::log_summary();

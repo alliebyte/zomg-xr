@@ -32,6 +32,7 @@
 #include "il2cpp_helpers.h"
 #include "log.h"
 #include "selftest.h"
+#include "xr/xr.h"
 
 namespace zomg::autoround {
 namespace {
@@ -617,6 +618,7 @@ void check_after_click_deadline(int64_t now) {
 ZOMG_HOOK(AutoMenuUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
   orig(self, mi);
   on_menu_update();
+  zomg::xr::on_menu_update();  // XR route-A probes, once; no-op unless debug.zomg.xr is set
 }
 
 ZOMG_HOOK(AutoInGameUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
@@ -825,6 +827,7 @@ void install_hooks() {
   const char *menu_ns = "Assets.Scripts.Unity.UI_New.Main";
   // The self-test's MainMenu::Update hook calls on_menu_update(); install ours only without it.
   bool menu_ok = ZOMG_SELFTEST ? true : hk::install<AutoMenuUpdate>({menu_ns, "MainMenu", "Update", 0});
+  if (!ZOMG_SELFTEST) zomg::xr::note_menu_hook(menu_ok);  // our hook also runs the XR probes
   bool match_ok = hk::install<AutoInGameUpdate>({kNsInGame, "InGame", "Update", 0});
   if (!menu_ok || !match_ok) {
     LOGE("autoround: driver hooks not installed (menu=%d match=%d); driver disabled", menu_ok ? 1 : 0,

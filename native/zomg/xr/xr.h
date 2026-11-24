@@ -1,0 +1,40 @@
+// M2.2 XR spike (prototype B plus read-only probes for route A). Dev only.
+//
+// Runtime gate: system property debug.zomg.xr, read once when libzomg loads.
+//   ''/'0'  off (default): no hook, no thread, no probe; the game is untouched.
+//   'probe' hooks eglSwapBuffers for timing stats only, and runs the route-A probes once from the
+//           MainMenu::Update hook. No OpenXR call is made.
+//   '1'     everything in 'probe', plus our own OpenXR instance and session (prototype B): each frame
+//           Unity's render thread swaps, we run one OpenXR frame on that thread and clear the left eye
+//           red and the right eye blue, with a white square at a world point 1 m ahead of the start pose.
+// Optional: debug.zomg.xr.origswap=0 skips the game's own eglSwapBuffers (experiment: does the hidden
+// window's swap throttle the frame loop?). Default 1.
+// Any failure logs "xr: disabled: <reason>"; the game keeps running with the plain original swap.
+//
+// Compile gate: CMake option ZOMG_XR (default ON). OFF builds get the empty stubs below.
+#pragma once
+
+#ifndef ZOMG_XR
+#define ZOMG_XR 0
+#endif
+
+namespace zomg::xr {
+#if ZOMG_XR
+// From libzomg's constructor, after shadowhook_init (Java main thread, inside the proxy's JNI_OnLoad).
+// Reads the gate; hooks eglSwapBuffers; in session mode also captures the JavaVM and UnityPlayer class.
+void early_init();
+// From the il2cpp_init hook (UnityMain thread), after the game hooks are installed. In session mode it
+// starts the zomg-xr thread that creates the OpenXR instance.
+void on_il2cpp_ready();
+// From the MainMenu::Update hook (game thread). Runs the route-A probes once.
+void on_menu_update();
+// From whoever installs a MainMenu::Update hook that calls on_menu_update() (the self-test row, or autoround's
+// own hook in builds without the self-test), before on_il2cpp_ready().
+void note_menu_hook(bool installed);
+#else
+inline void early_init() {}
+inline void on_il2cpp_ready() {}
+inline void on_menu_update() {}
+inline void note_menu_hook(bool) {}
+#endif
+}  // namespace zomg::xr

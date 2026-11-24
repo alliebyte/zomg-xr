@@ -25,7 +25,7 @@ Local copy (git-ignored): `input/btd6-57.4/`
 - The managed `UnityEngine.XRModule.dll` (XRDisplaySubsystem, InputDevices) is compiled into the build.
 - URP's `XRSystem`, `XRPass` and `XRLayout` types are present, so URP's stereo rendering path exists in the game's code.
 - Missing: `Unity.XR.Management` and the OpenXR package's C# side. We would have to supply loader and provider registration ourselves, for example a native Unity XR SDK provider plus mod code that creates the subsystems.
-- So the realistic target is **driving Unity's own XR stack**, not a hand-rolled per-eye blit, though that blit remains the fallback.
+- Route choice (Unity XR display subsystem vs our own per-eye rendering) is tracked in `docs/xr-rendering.md` (M2.2).
 
 ## Store / licensing (risk for the Quest)
 - Permissions include `com.android.vending.CHECK_LICENSE` and `BILLING`. The Dex code includes Google Play licensing (LVL), Play Integrity, Play Games v2 and Play asset packs.
@@ -36,7 +36,7 @@ Local copy (git-ignored): `input/btd6-57.4/`
 
 ## Quest 3 launch test (2026-11-23): PASSED
 - Installed with `adb install-multiple base.apk split_config.arm64_v8a.apk` on a Quest 3 (Android 14, API 34). The Quest has no Play Store or Play Services.
-- All Play calls fail without stopping the game: Play Services missing, Play Games auto sign-in skipped, Integrity says "Phonesky is not installed". The game keeps running, downloads its content and **plays (tutorial confirmed)** as a flat panel. The GPU driver loaded is Adreno OpenGL ES.
+- All Play calls fail without stopping the game: Play Services missing, Play Games auto sign-in skipped, Integrity says "Phonesky is not installed". The game keeps running, downloads its content and **plays (tutorial confirmed)** as a flat panel. (Correction, M2.2: the Adreno GLES driver seen at launch belongs to Android's HWUI `RenderThread`. Unity itself renders with **Vulkan** by default on the Quest (`SystemInfo.graphicsDeviceType = 21`, `vulkan.adreno.so` loaded on `UnityMain`). Launching with `-e unity -force-gles` switches it to GLES3, and the game plays normally that way. See `docs/xr-rendering.md`.)
 - Asset cache on the Quest: `/sdcard/Android/data/com.ninjakiwi.bloonstd6/files/UnityCache/Shared/<hash>/<hash>/{__data,__info}`. It's the same layout and the same bytes as the BlueStacks copy, so the bundles can be pushed with `adb push` instead of downloaded.
 - Not yet checked: starting fully offline with a pushed cache.
 

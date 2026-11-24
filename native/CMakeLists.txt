@@ -43,6 +43,16 @@ endif()
 # player builds (M7): then the code and its strings are not compiled in at all.
 option(ZOMG_DEV_AUTOROUND "Build the dev-only auto-round driver and probes" ON)
 
+# Dev-only XR spike (zomg/xr/, M2.2), runtime gate debug.zomg.xr. Needs the OpenXR headers that
+# tools/openxr_loader.py extracts from the hash-checked Khronos AAR (build_native.sh passes the path). The
+# loader library itself is dlopen'ed at runtime, never linked.
+option(ZOMG_XR "Build the dev-only XR spike (OpenXR session + route-A probes)" ON)
+set(ZOMG_OPENXR_INCLUDE "" CACHE PATH "OpenXR headers (build/cache/openxr-<ver>/include)")
+if(ZOMG_XR AND NOT EXISTS "${ZOMG_OPENXR_INCLUDE}/openxr/openxr.h")
+  message(FATAL_ERROR "OpenXR headers not found at '${ZOMG_OPENXR_INCLUDE}'. Run: python3 tools/openxr_loader.py "
+                      "(or configure with -DZOMG_XR=OFF)")
+endif()
+
 # The mod itself.
 add_library(zomg SHARED
   zomg/zomg.cpp
@@ -55,9 +65,19 @@ add_library(zomg SHARED
 if(ZOMG_DEV_AUTOROUND)
   target_sources(zomg PRIVATE zomg/autoround.cpp)
 endif()
+if(ZOMG_XR)
+  target_sources(zomg PRIVATE zomg/xr/xr_loader.cpp zomg/xr/xr_session.cpp zomg/xr/xr_spike_b.cpp zomg/xr/xr_probe.cpp)
+  # -isystem: the Khronos headers aren't ours to warn about.
+  target_include_directories(zomg SYSTEM PRIVATE ${ZOMG_OPENXR_INCLUDE})
+  # OpenXR C idiom `XrFoo x{XR_TYPE_FOO};` zero-fills `next` and the rest; don't warn about it.
+  set_source_files_properties(zomg/xr/xr_loader.cpp zomg/xr/xr_session.cpp zomg/xr/xr_spike_b.cpp zomg/xr/xr_probe.cpp
+                              PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+  # libEGL/libGLESv3 are already in every app process (HWUI); libopenxr_loader.so is NOT linked.
+  target_link_libraries(zomg EGL GLESv3)
+endif()
 target_compile_options(zomg PRIVATE -Wall -Wextra)
 target_compile_features(zomg PRIVATE cxx_std_20)
-target_compile_definitions(zomg PRIVATE ZOMG_SELFTEST=$<BOOL:${ZOMG_SELFTEST}> ZOMG_DEV_AUTOROUND=$<BOOL:${ZOMG_DEV_AUTOROUND}> ZOMG_LOG_MIN_LEVEL=${ZOMG_LOG_MIN_LEVEL_NUM})
+target_compile_definitions(zomg PRIVATE ZOMG_SELFTEST=$<BOOL:${ZOMG_SELFTEST}> ZOMG_DEV_AUTOROUND=$<BOOL:${ZOMG_DEV_AUTOROUND}> ZOMG_XR=$<BOOL:${ZOMG_XR}> ZOMG_LOG_MIN_LEVEL=${ZOMG_LOG_MIN_LEVEL_NUM})
 target_include_directories(zomg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/shadowhook/shadowhook/src/main/cpp/include)
 target_link_libraries(zomg shadowhook log)
 target_link_options(zomg PRIVATE ${PAGE_FLAGS})
