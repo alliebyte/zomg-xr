@@ -2,67 +2,22 @@
 //
 // 1. On load, hook il2cpp_init in libil2cpp.so (ShadowHook queues the hook until
 //    the library is loaded).
-// 2. Once IL2CPP is up, find a few game classes by name through IL2CPP's exported
+// 2. Once IL2CPP is up (see il2cpp_api/il2cpp_helpers), find a few game classes by name through IL2CPP's exported
 //    runtime API, log every method with "Round" in its name, and hook the ones whose
 //    signature our generic forwarder can pass through safely.
 // 3. Each hooked method logs when it runs, then calls the original.
-#include <android/log.h>
 #include <cstdint>
-#include <cstring>
 #include <cstdio>
-#include <dlfcn.h>
+#include <cstring>
 #include <utility>
 
+#include "il2cpp_api.h"
+#include "il2cpp_helpers.h"
+#include "log.h"
+#include "selftest.h"
 #include "shadowhook.h"
 
-#define TAG "zomg"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
-
-// ---- Minimal IL2CPP API surface (opaque handles; resolved from libil2cpp's exports).
-struct Il2CppDomain;
-struct Il2CppAssembly;
-struct Il2CppImage;
-struct Il2CppClass;
-struct Il2CppType;
-struct MethodInfo;
-
-// Resolved with dlsym once libil2cpp.so is loaded (bionic binds symbols at load
-// time, so plain or weak externs would not see a library loaded after us).
-#define IL2CPP_API(X)                                                                      \
-  X(Il2CppDomain *, il2cpp_domain_get, ())                                                 \
-  X(const Il2CppAssembly **, il2cpp_domain_get_assemblies, (const Il2CppDomain *, size_t *)) \
-  X(const Il2CppImage *, il2cpp_assembly_get_image, (const Il2CppAssembly *))              \
-  X(const char *, il2cpp_image_get_name, (const Il2CppImage *))                            \
-  X(Il2CppClass *, il2cpp_class_from_name, (const Il2CppImage *, const char *, const char *)) \
-  X(const MethodInfo *, il2cpp_class_get_methods, (Il2CppClass *, void **))                \
-  X(const char *, il2cpp_method_get_name, (const MethodInfo *))                            \
-  X(uint32_t, il2cpp_method_get_param_count, (const MethodInfo *))                         \
-  X(const Il2CppType *, il2cpp_method_get_param, (const MethodInfo *, uint32_t))           \
-  X(const Il2CppType *, il2cpp_method_get_return_type, (const MethodInfo *))               \
-  X(int, il2cpp_type_get_type, (const Il2CppType *))                                       \
-  X(char *, il2cpp_type_get_name, (const Il2CppType *))
-
-#define DECLARE_PTR(ret, name, args) ret(*name) args = nullptr;
-namespace { IL2CPP_API(DECLARE_PTR) }
-#undef DECLARE_PTR
-
-namespace {
-bool resolve_il2cpp_api() {
-  void *h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
-  if (h == nullptr) {
-    LOGE("libil2cpp.so not loaded: %s", dlerror());
-    return false;
-  }
-  bool ok = true;
-#define RESOLVE(ret, name, args)                                           \
-  name = reinterpret_cast<ret(*) args>(dlsym(h, #name));                   \
-  if (name == nullptr) { LOGE("missing IL2CPP export %s", #name); ok = false; }
-  IL2CPP_API(RESOLVE)
-#undef RESOLVE
-  return ok;
-}
-}  // namespace
+using namespace zomg::il2cpp;
 
 namespace {
 
@@ -120,37 +75,24 @@ const Target kTargets[] = {
     {"Assets.Scripts.Unity.UI_New.InGame", "InGame"},
 };
 
-Il2CppClass *find_class(const char *ns, const char *name) {
-  size_t count = 0;
-  const Il2CppAssembly **assemblies = il2cpp_domain_get_assemblies(il2cpp_domain_get(), &count);
-  for (size_t i = 0; i < count; i++) {
-    const Il2CppImage *img = il2cpp_assembly_get_image(assemblies[i]);
-    if (Il2CppClass *k = il2cpp_class_from_name(img, ns, name)) {
-      LOGI("found %s.%s in %s", ns, name, il2cpp_image_get_name(img));
-      return k;
-    }
-  }
-  return nullptr;
-}
-
 void describe_and_maybe_hook(const Target &t, const MethodInfo *m) {
-  const char *name = il2cpp_method_get_name(m);
-  uint32_t nparams = il2cpp_method_get_param_count(m);
-  int ret = il2cpp_type_get_type(il2cpp_method_get_return_type(m));
+  const char *name = api::il2cpp_method_get_name(m);
+  uint32_t nparams = api::il2cpp_method_get_param_count(m);
+  int ret = api::il2cpp_type_get_type(api::il2cpp_method_get_return_type(m));
 
   char sig[512];
   int off = snprintf(sig, sizeof sig, "%s.%s::%s(", t.ns, t.klass, name);
   bool safe = !(ret != kTypeVoid && is_unsafe_for_forwarder(ret));
   for (uint32_t p = 0; p < nparams && off < static_cast<int>(sizeof sig); p++) {
-    const Il2CppType *pt = il2cpp_method_get_param(m, p);
-    if (is_unsafe_for_forwarder(il2cpp_type_get_type(pt))) safe = false;
-    off += snprintf(sig + off, sizeof sig - off, "%s%s", p ? ", " : "", il2cpp_type_get_name(pt));
+    const Il2CppType *pt = api::il2cpp_method_get_param(m, p);
+    if (is_unsafe_for_forwarder(api::il2cpp_type_get_type(pt))) safe = false;
+    off += snprintf(sig + off, sizeof sig - off, "%s%s", p ? ", " : "", type_name(pt).c_str());
   }
   if (off < static_cast<int>(sizeof sig)) snprintf(sig + off, sizeof sig - off, ")");
   // this + params + hidden MethodInfo* must fit in x0-x7.
   if (nparams + 2 > 8) safe = false;
 
-  void *target = *reinterpret_cast<void *const *>(m);  // MethodInfo::methodPointer is the first field
+  void *target = method_ptr(m);
   LOGI("method %s ret=0x%x ptr=%p %s", sig, ret, target, safe ? "" : "[skip: unsafe signature]");
   if (!safe || target == nullptr || g_used >= kSlots) return;
 
@@ -167,13 +109,10 @@ void describe_and_maybe_hook(const Target &t, const MethodInfo *m) {
 void install_game_hooks() {
   for (const Target &t : kTargets) {
     Il2CppClass *k = find_class(t.ns, t.klass);
-    if (k == nullptr) {
-      LOGE("class not found: %s.%s", t.ns, t.klass);
-      continue;
-    }
+    if (k == nullptr) continue;  // find_class already logged
     void *iter = nullptr;
-    while (const MethodInfo *m = il2cpp_class_get_methods(k, &iter)) {
-      if (strstr(il2cpp_method_get_name(m), "Round") != nullptr) describe_and_maybe_hook(t, m);
+    while (const MethodInfo *m = api::il2cpp_class_get_methods(k, &iter)) {
+      if (strstr(api::il2cpp_method_get_name(m), "Round") != nullptr) describe_and_maybe_hook(t, m);
     }
   }
   LOGI("installed %d game hooks", g_used);
@@ -187,8 +126,11 @@ int hooked_il2cpp_init(const char *domain_name) {
   LOGI("il2cpp_init(%s) entering", domain_name ? domain_name : "(null)");
   int r = reinterpret_cast<il2cpp_init_t>(g_orig_il2cpp_init)(domain_name);
   LOGI("il2cpp_init returned %d", r);
-  if (resolve_il2cpp_api()) {
+  if (api::resolve()) {
     install_game_hooks();
+    zomg::run_selftest();
+  } else {
+    LOGE("IL2CPP API incomplete: game hooks disabled, game continues unmodded");
   }
   return r;
 }
