@@ -2,7 +2,7 @@
 
 Static findings from M2.2, from the IL2CPP name index and `strings`/`nm` on the user's libs, kept local. Only names are quoted here. Confidence is marked **H**/**M**/**L** for high, medium and low.
 
-## Route decision (M2.2, in progress)
+## Route decision (M2.2): route A chosen, 2026-11-27
 - **A: drive Unity's XR display subsystem.** We supply a native Unity XR SDK display provider backed by our OpenXR session, and URP renders its own per-eye passes into our swapchains. This is the target, pending the A spike.
 - **B: our own OpenXR session in libzomg.** We render the game camera per eye and copy it into the swapchain. This is the fallback. Its instance and session code is shared with A.
 - **Hybrid B+** (if A fails): our session, with URP's XR passes driven through `XRSystem.SetLayoutOverride` / `XRLayout.AddCamera` and our own `XRView` matrices. It needs no manifest and no XR SDK headers.
