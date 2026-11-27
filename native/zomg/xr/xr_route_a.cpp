@@ -160,9 +160,9 @@ int g_pt_key_level = 4;    // debug.zomg.xr.a.passthrough.key, in 1/255
 // textures and our GL objects only; the session and swapchains survive and their images are wrapped again (to bisect).
 enum class RestartMode { Session, Textures };
 RestartMode g_restart = RestartMode::Session;  // set in route_a_early_init
-// debug.zomg.xr.a.pixelcheck (default 1): the sampled magenta pre-clear and 5x5 readback. 0 = never touch the eye
+// debug.zomg.xr.a.pixelcheck (default 0; 1 re-enables it, suspected trigger of the A1n/A1q driver crash): the sampled magenta pre-clear and 5x5 readback. 0 = never touch the eye
 // images except for the passthrough key (to bisect a crash that follows a sampled frame).
-bool g_pixel_check = true;  // set in route_a_early_init
+bool g_pixel_check = false;  // set in route_a_early_init
 
 void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void fail(const char *fmt, ...) {
@@ -1580,7 +1580,7 @@ void route_a_early_init() {
   if (!rm.empty() && rm != "session" && rm != "textures") {
     LOGW("xr-a: unknown debug.zomg.xr.a.restart='%s' (session|textures); using session", rm.c_str());
   }
-  g_pixel_check = prop("debug.zomg.xr.a.pixelcheck") != "0";
+  g_pixel_check = prop("debug.zomg.xr.a.pixelcheck") == "1";  // off by default: A1n/A1q Adreno SIGSEGV at a sampled frame, A1r clean without it
   set_want_passthrough(g_passthrough);  // before on_il2cpp_ready starts the instance thread
   LOGI("xr-a: route A armed: plugin '%s', display '%s', skipPresentToMainScreen=%d, UI sink pass %s "
        "(debug.zomg.xr.a.uisink), world scale %.3f game units per metre (debug.zomg.xr.a.worldscale), passthrough %s "
