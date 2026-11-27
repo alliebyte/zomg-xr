@@ -28,6 +28,10 @@
 //  - Position probe (A1m): each camera line also logs its transform position, lossyScale, fieldOfView, near and far;
 //    each captured AddPass line also logs the eye's world position from the pass's view matrix and its offset from the
 //    camera, in game units.
+//  - Clear/alpha probe (passthrough): each camera line also logs clearFlags, backgroundColor (with alpha), allowHDR
+//    and, with URP data, renderPostProcessing and dithering; probe 0 also logs the URP asset's
+//    allowPostProcessAlphaOutput (GraphicsSettings.currentRenderPipeline). Whether Unity's own alpha can reach 0 where
+//    nothing is drawn depends on these (URP's post-processing writes alpha 1 unless that flag is set).
 //  - Canvas probe (A1m, missing UI): at step 3 OK and at the window end, up to 24 active Canvases (name, renderMode,
 //    worldCamera, sortingOrder, isRootCanvas, planeDistance) via Object.FindObjectsByType/FindObjectsOfType(Type),
 //    only when UnityEngine.Object and Canvas are already initialised.
@@ -158,6 +162,18 @@ std::string get_name(const MethodInfo *m, void *obj) {
 struct Rect {
   float x, y, w, h;
 };
+struct Color {
+  float r, g, b, a;
+};
+const char *clear_name(int c) {
+  switch (c) {
+    case 1: return "Skybox";
+    case 2: return "SolidColor";
+    case 3: return "Depth";
+    case 4: return "Nothing";
+    default: return "?";
+  }
+}
 struct Vec3 {
   float x, y, z;
 };
@@ -196,6 +212,9 @@ struct Api {
   // for each XR pass (XRPass.GetViewMatrix(int)), from which the eye's world position follows.
   const MethodInfo *get_transform = nullptr, *tr_pos = nullptr, *tr_lossy = nullptr, *cam_fov = nullptr,
                    *cam_near = nullptr, *cam_far = nullptr, *pass_view = nullptr;
+  // Clear/alpha probe (passthrough).
+  const MethodInfo *cam_clear = nullptr, *cam_bg = nullptr, *cam_hdr = nullptr, *ucd_postfx = nullptr,
+                   *ucd_dither = nullptr, *gs_pipeline = nullptr, *urp_alpha_out = nullptr;
   // Canvas probe: Object.FindObjectsByType/FindObjectsOfType (whichever overload survived) on System.Type Canvas.
   Il2CppClass *canvas_class = nullptr;
   const MethodInfo *find_objects = nullptr;
@@ -280,6 +299,14 @@ void resolve_api() {
   api.cam_near = getter(kUE, "Camera", "get_nearClipPlane", 0, "System.Single");
   api.cam_far = getter(kUE, "Camera", "get_farClipPlane", 0, "System.Single");
   api.pass_view = getter(kXR, "XRPass", "GetViewMatrix", 1, "UnityEngine.Matrix4x4");
+  api.cam_clear = getter(kUE, "Camera", "get_clearFlags", 0, "UnityEngine.CameraClearFlags");
+  api.cam_bg = getter(kUE, "Camera", "get_backgroundColor", 0, "UnityEngine.Color");
+  api.cam_hdr = getter(kUE, "Camera", "get_allowHDR", 0, "System.Boolean");
+  api.ucd_postfx = getter(kURP, "UniversalAdditionalCameraData", "get_renderPostProcessing", 0, "System.Boolean");
+  api.ucd_dither = getter(kURP, "UniversalAdditionalCameraData", "get_dithering", 0, "System.Boolean");
+  api.gs_pipeline = getter("UnityEngine.Rendering", "GraphicsSettings", "get_currentRenderPipeline", 0,
+                           "UnityEngine.Rendering.RenderPipelineAsset");
+  api.urp_alpha_out = getter(kURP, "UniversalRenderPipelineAsset", "get_allowPostProcessAlphaOutput", 0, "System.Boolean");
   api.canvas_class = il::find_class(kUE, "Canvas");
   api.canvas_sorting = getter(kUE, "Canvas", "get_sortingOrder", 0, "System.Int32");
   api.canvas_is_root = getter(kUE, "Canvas", "get_isRootCanvas", 0, "System.Boolean");
@@ -429,8 +456,10 @@ void log_camera_transform(int probe, uint64_t i, Il2CppObject *cam) {
        static_cast<double>(zn), static_cast<double>(zf));
 }
 
+bool static_owner_inited(const MethodInfo *m);  // defined below; guards static invokes (no early .cctor)
+
 void log_cameras(int probe) {
-  Il2CppObject *arr = get_obj(api.all_cameras, nullptr);
+  Il2CppObject *arr = static_owner_inited(api.all_cameras) ? get_obj(api.all_cameras, nullptr) : nullptr;
   if (arr == nullptr) {
     LOGW("xr-a: diag: probe %d: Camera.allCameras unavailable", probe);
     return;
@@ -438,6 +467,19 @@ void log_cameras(int probe) {
   const uint64_t n = il::read_field<uint64_t>(arr, kArrayMaxLength);
   LOGI("xr-a: diag: probe %d: Camera.allCameras = %" PRIu64 " enabled camera(s)%s", probe, n,
        n > kMaxCameras ? " (logging the first 12)" : "");
+  if (probe == 0) {
+    Il2CppObject *asset = static_owner_inited(api.gs_pipeline) ? get_obj(api.gs_pipeline, nullptr) : nullptr;
+    Il2CppClass *ak = asset && il::api::il2cpp_object_get_class ? il::api::il2cpp_object_get_class(asset) : nullptr;
+    const char *an = ak && il::api::il2cpp_class_get_name ? il::api::il2cpp_class_get_name(ak) : "?";
+    if (an == nullptr) an = "?";
+    bool alpha_out = false;
+    // Only on the URP asset class itself (the getter's declaring class); anything else is logged as unknown.
+    const bool is_urp = an != nullptr && std::strcmp(an, "UniversalRenderPipelineAsset") == 0;
+    const bool have = is_urp && get_val(api.urp_alpha_out, asset, &alpha_out);
+    LOGI("xr-a: diag: probe 0: render pipeline asset %p (%s): allowPostProcessAlphaOutput=%d (with post-processing on "
+         "and this 0, URP writes alpha 1)",
+         static_cast<void *>(asset), an, have ? (alpha_out ? 1 : 0) : -1);
+  }
   for (uint64_t i = 0; i < n && i < kMaxCameras; i++) {
     auto *cam = il::read_field<Il2CppObject *>(arr, kArrayData + 8 * i);
     if (cam == nullptr) continue;
@@ -460,6 +502,18 @@ void log_cameras(int probe) {
          eye, eye_name(eye), stereo ? 1 : 0, static_cast<double>(depth), ortho ? 1 : 0, static_cast<uint32_t>(mask),
          static_cast<double>(r.x), static_cast<double>(r.y), static_cast<double>(r.w), static_cast<double>(r.h));
     log_camera_transform(probe, i, cam);
+    {
+      int32_t clear = -1;
+      Color bg{NAN, NAN, NAN, NAN};
+      bool hdr = false;
+      const bool have_hdr = get_val(api.cam_hdr, cam, &hdr);
+      get_val(api.cam_clear, cam, &clear);
+      get_val(api.cam_bg, cam, &bg);
+      LOGI("xr-a: diag: probe %d: cam[%" PRIu64 "]   clearFlags=%d(%s) backgroundColor=(%.3f, %.3f, %.3f, alpha %.3f) "
+           "allowHDR=%d",
+           probe, i, clear, clear_name(clear), static_cast<double>(bg.r), static_cast<double>(bg.g),
+           static_cast<double>(bg.b), static_cast<double>(bg.a), have_hdr ? (hdr ? 1 : 0) : -1);
+    }
     Il2CppObject *ucd = nullptr;
     if (api.get_component != nullptr) {
       if (Il2CppString *s = il::new_string("UniversalAdditionalCameraData")) {
@@ -479,9 +533,13 @@ void log_cameras(int probe) {
     const bool have_allow = get_val(api.ucd_allow_xr, ucd, &allow);
     int32_t stack = -1;
     if (api.ucd_cameras) stack = list_size(il::read_field<Il2CppObject *>(ucd, *api.ucd_cameras));
-    LOGI("xr-a: diag: probe %d: cam[%" PRIu64 "]   URP renderType=%d(%s) allowXRRendering=%d camera stack=%d%s", probe, i,
-         have_type ? rtype : -1, !have_type ? "?" : rtype == 0 ? "Base" : rtype == 1 ? "Overlay" : "other",
-         have_allow ? (allow ? 1 : 0) : -1, stack, stack < 0 ? " (null list)" : "");
+    bool postfx = false, dither = false;
+    const bool have_postfx = get_val(api.ucd_postfx, ucd, &postfx), have_dither = get_val(api.ucd_dither, ucd, &dither);
+    LOGI("xr-a: diag: probe %d: cam[%" PRIu64 "]   URP renderType=%d(%s) allowXRRendering=%d camera stack=%d%s "
+         "renderPostProcessing=%d dithering=%d",
+         probe, i, have_type ? rtype : -1, !have_type ? "?" : rtype == 0 ? "Base" : rtype == 1 ? "Overlay" : "other",
+         have_allow ? (allow ? 1 : 0) : -1, stack, stack < 0 ? " (null list)" : "",
+         have_postfx ? (postfx ? 1 : 0) : -1, have_dither ? (dither ? 1 : 0) : -1);
   }
 }
 

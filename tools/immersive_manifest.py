@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Manifest edits that make the patched BTD6 launch as an immersive VR (OpenXR) app on Quest 3.
 
-Used by tools/patch_apk.py under --immersive. Pure functions on an axml.Doc; no file access.
-Later milestones (passthrough, anchors, hand tracking) add their edits here or in sibling modules.
+Used by tools/patch_apk.py under --immersive (apply) and --passthrough (apply_passthrough, after apply).
+Pure functions on an axml.Doc; no file access. Later milestones (anchors, hand tracking) add their edits here
+or in sibling modules.
 """
 from __future__ import annotations
 
@@ -16,6 +17,10 @@ from axml import Doc, Element
 LAUNCHER_ACTIVITY = "com.unity3d.player.UnityPlayerActivity"
 VR_CATEGORY = "com.oculus.intent.category.VR"
 HMD_CATEGORY = "org.khronos.openxr.intent.category.IMMERSIVE_HMD"
+HEADTRACKING_FEATURE = "android.hardware.vr.headtracking"
+# Meta's runtime offers XR_FB_passthrough only to apps that declare this feature (runtime 210.137 logs
+# "skipping extension=`XR_FB_passthrough` due to: missing uses-feature string `com.oculus.feature.PASSTHROUGH`").
+PASSTHROUGH_FEATURE = "com.oculus.feature.PASSTHROUGH"
 
 SCREEN_ORIENTATION_LANDSCAPE = 0
 LAUNCH_MODE_SINGLE_TASK = 2
@@ -110,9 +115,9 @@ def apply(doc: Doc) -> list[str]:
 
     # Manifest-level items go just before <application>.
     at = root.children.index(app)
-    if _with_name(doc, root, "uses-feature", "android.hardware.vr.headtracking"):
+    if _with_name(doc, root, "uses-feature", HEADTRACKING_FEATURE):
         raise ManifestMismatch("manifest already has the headtracking uses-feature")
-    doc.add_element(root, "uses-feature", [("name", "android.hardware.vr.headtracking"),
+    doc.add_element(root, "uses-feature", [("name", HEADTRACKING_FEATURE),
                                           ("required", True), ("version", 1)], index=at)
     notes.append("manifest: + uses-feature android.hardware.vr.headtracking required=true version=1")
     at += 1
@@ -137,6 +142,22 @@ def apply(doc: Doc) -> list[str]:
         doc.add_element(intent, "action", [("name", action)])
         notes.append(f"queries: + intent action {action}")
     return notes
+
+
+def apply_passthrough(doc: Doc) -> list[str]:
+    """Opt-in (--passthrough), after apply(): declare the passthrough feature, required, as Meta's docs specify.
+
+    Inserted right after the headtracking uses-feature that apply() added. Returns the list of changes.
+    """
+    root = doc.root()
+    if _with_name(doc, root, "uses-feature", PASSTHROUGH_FEATURE):
+        raise AlreadyImmersive(f"manifest already has uses-feature {PASSTHROUGH_FEATURE}; start from the original APK")
+    head = _with_name(doc, root, "uses-feature", HEADTRACKING_FEATURE)
+    if head is None:
+        raise ManifestMismatch("no headtracking uses-feature: apply the immersive edits first")
+    doc.add_element(root, "uses-feature", [("name", PASSTHROUGH_FEATURE), ("required", True)],
+                    index=root.children.index(head) + 1)
+    return [f"manifest: + uses-feature {PASSTHROUGH_FEATURE} required=true"]
 
 
 if __name__ == "__main__":

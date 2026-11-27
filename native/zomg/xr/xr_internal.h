@@ -76,7 +76,11 @@ jobject activity_global_ref(JNIEnv *env);
 // Resolved only when the extension is enabled; may stay null.
 #define ZOMG_XR_OPTIONAL_FNS(X)                \
   X(xrEnumerateDisplayRefreshRatesFB)          \
-  X(xrGetDisplayRefreshRateFB)
+  X(xrGetDisplayRefreshRateFB)                 \
+  X(xrCreatePassthroughFB)                     \
+  X(xrDestroyPassthroughFB)                    \
+  X(xrCreatePassthroughLayerFB)                \
+  X(xrDestroyPassthroughLayerFB)
 
 struct Fns {
   PFN_xrGetInstanceProcAddr xrGetInstanceProcAddr = nullptr;
@@ -152,6 +156,15 @@ bool swapchain_info(int eye, SwapchainInfo *out);  // false before the session e
 // Swapchain colour format order: false (default) SRGB8_ALPHA8 then RGBA8; true RGBA8 (UNORM) then SRGB8_ALPHA8.
 // Takes effect only if called before the session is created (read once there). Any thread.
 void set_swapchain_prefer_unorm(bool unorm);
+// Passthrough behind the projection layer (route A only; XR_FB_passthrough). Call before start_instance_thread():
+// the instance thread enables the extension if `want` and the runtime offers it (Meta's runtime hides it unless the
+// manifest has uses-feature com.oculus.feature.PASSTHROUGH: patch_apk.py --passthrough). The session then creates a
+// running passthrough feature and a RECONSTRUCTION layer; split_frame_end submits it under the projection layer, and
+// gives the projection layer XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT (premultiplied alpha). Any failure
+// logs and leaves the frame opaque, as before.
+void set_want_passthrough(bool want);
+// True while the passthrough layer exists and is submitted each frame (no non-recoverable error reported). Any thread.
+bool passthrough_active();
 struct SplitFrame {
   bool open = false;  // xrBeginFrame succeeded; split_frame_end must be called
   bool should_render = false;
@@ -167,7 +180,8 @@ struct SplitFrame {
 // Returns f->open.
 bool split_frame_begin(SplitFrame *f);
 // Releases the acquired images and ends the frame: one projection layer if `submit_layer` and both eyes are
-// ready, else 0 layers. No-op if !f->open. Returns true if a layer was submitted.
+// ready, else none; with passthrough_active(), the passthrough layer first (also on frames without a projection
+// layer). No-op if !f->open. Returns true if a projection layer was submitted.
 bool split_frame_end(SplitFrame *f, bool submit_layer);
 // Route A failed: end our use of OpenXR. Logs "xr: disabled: <reason>" and tears down like disable(): with the
 // session's context current it destroys everything, so the runtime sees the session end (before_teardown runs

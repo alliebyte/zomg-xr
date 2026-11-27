@@ -27,6 +27,12 @@ Opt-in --immersive (off by default; without it the output is exactly as describe
                                      every other entry keep their contents unchanged, then the APK is zipaligned.
   Manifest changes need a full install (base + split); --split-only --immersive only adds the loader.
 
+Opt-in --passthrough (needs --immersive and a full patch, not --split-only):
+  base.apk
+    AndroidManifest.xml           <- also gets uses-feature com.oculus.feature.PASSTHROUGH (required). Without it,
+                                     Meta's runtime does not offer XR_FB_passthrough. Route A uses it with
+                                     debug.zomg.xr=a (debug.zomg.xr.a.passthrough, default 1).
+
 Opt-in --xr-provider (dev, M2.2 prototype A; needs --immersive and a full patch, not --split-only):
   base.apk
     assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json  <- NEW file, our own content: declares
@@ -120,7 +126,7 @@ def patch_split(src: Path, dst: Path, mod_dir: Path, extra_libs: dict[str, Path]
             zout.write(path, LIB_DIR + dest_name, compress_type=zipfile.ZIP_DEFLATED)
 
 
-def edit_base_manifest(src: Path) -> tuple[bytes, list[str]]:
+def edit_base_manifest(src: Path, passthrough: bool = False) -> tuple[bytes, list[str]]:
     """Parse and edit base.apk's manifest in memory. Writes nothing; exits on any problem."""
     import axml
     import immersive_manifest
@@ -134,6 +140,11 @@ def edit_base_manifest(src: Path) -> tuple[bytes, list[str]]:
         notes = immersive_manifest.apply(doc)
     except (immersive_manifest.AlreadyImmersive, immersive_manifest.ManifestMismatch) as e:
         sys.exit(f"--immersive: {e}")
+    if passthrough:
+        try:
+            notes += immersive_manifest.apply_passthrough(doc)
+        except (immersive_manifest.AlreadyImmersive, immersive_manifest.ManifestMismatch) as e:
+            sys.exit(f"--passthrough: {e}")
     return doc.serialize(), notes
 
 
@@ -184,6 +195,10 @@ def main() -> None:
                     help="dev, opt-in (needs --immersive, full patch): add our own "
                          "assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json to base.apk so Unity "
                          "can discover the route-A XR display provider in libzomg (active only with debug.zomg.xr=a)")
+    ap.add_argument("--passthrough", action="store_true",
+                    help="opt-in (needs --immersive, full patch): also declare uses-feature "
+                         "com.oculus.feature.PASSTHROUGH (required), so Meta's runtime offers XR_FB_passthrough "
+                         "(route A's passthrough background, debug.zomg.xr.a.passthrough)")
     ap.add_argument("--cache", type=Path, default=ROOT / "build/cache", help="download cache for --immersive")
     ap.add_argument("--keys", type=Path, default=ROOT / "keys")
     args = ap.parse_args()
@@ -201,6 +216,10 @@ def main() -> None:
         sys.exit("--xr-provider needs --immersive (route A runs as an immersive OpenXR app)")
     if args.xr_provider and args.split_only:
         sys.exit("--xr-provider adds a file to base.apk; run a full patch (without --split-only)")
+    if args.passthrough and not args.immersive:
+        sys.exit("--passthrough needs --immersive (passthrough is an OpenXR feature of the immersive app)")
+    if args.passthrough and args.split_only:
+        sys.exit("--passthrough changes base.apk's manifest; run a full patch (without --split-only)")
 
     extra_libs: dict[str, Path] = {}
     if args.immersive:
@@ -214,7 +233,7 @@ def main() -> None:
     # signed in a temporary directory; --out is only written once all of it has succeeded.
     manifest: tuple[bytes, list[str]] | None = None
     if args.immersive and not args.split_only:
-        manifest = edit_base_manifest(args.apk_dir / "base.apk")
+        manifest = edit_base_manifest(args.apk_dir / "base.apk", passthrough=args.passthrough)
 
     tools = build_tools()
     ks, pw_file = ensure_keystore(args.keys)

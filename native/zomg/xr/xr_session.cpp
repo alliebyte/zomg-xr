@@ -31,6 +31,12 @@ namespace zomg::xr {
 // Swapchain colour format preference (set_swapchain_prefer_unorm). Read once, when the session is created.
 static std::atomic<bool> g_prefer_unorm{false};
 void set_swapchain_prefer_unorm(bool unorm) { g_prefer_unorm.store(unorm); }
+// Passthrough (set_want_passthrough, route A): asked for before the instance thread starts; active once the session's
+// passthrough layer exists, until a non-recoverable passthrough error.
+static std::atomic<bool> g_want_passthrough{false};
+static std::atomic<bool> g_pt_active{false};
+void set_want_passthrough(bool want) { g_want_passthrough.store(want); }
+bool passthrough_active() { return g_pt_active.load(std::memory_order_acquire); }
 
 namespace {
 
@@ -62,6 +68,7 @@ struct State {
   XrVersion gles_min = 0, gles_max = 0;
   XrViewConfigurationView views[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
   bool has_opaque = false;
+  bool pt_ext = false;  // XR_FB_passthrough enabled on the instance and the system supports it
   int64_t ready_ns = 0;
 
   // Render thread only.
@@ -70,6 +77,8 @@ struct State {
   XrSession session = XR_NULL_HANDLE;
   XrSpace space = XR_NULL_HANDLE;
   Swapchain sc[2];
+  XrPassthroughFB pt = XR_NULL_HANDLE;              // children of the session (XR_FB_passthrough)
+  XrPassthroughLayerFB pt_layer = XR_NULL_HANDLE;
   int64_t format = 0;
   XrSessionState sstate = XR_SESSION_STATE_UNKNOWN;
   bool running = false;
@@ -124,6 +133,11 @@ void destroy_session_objects() {
     XrResult r = g_fn.xrEndSession(g.session);
     LOGD("xr: xrEndSession before teardown (state %s): %s", state_name(g.sstate), rs(r));
   }
+  g_pt_active.store(false, std::memory_order_release);
+  if (g.pt_layer != XR_NULL_HANDLE && g_fn.xrDestroyPassthroughLayerFB) g_fn.xrDestroyPassthroughLayerFB(g.pt_layer);
+  g.pt_layer = XR_NULL_HANDLE;
+  if (g.pt != XR_NULL_HANDLE && g_fn.xrDestroyPassthroughFB) g_fn.xrDestroyPassthroughFB(g.pt);
+  g.pt = XR_NULL_HANDLE;
   for (Swapchain &s : g.sc) {
     if (s.handle != XR_NULL_HANDLE && g_fn.xrDestroySwapchain) g_fn.xrDestroySwapchain(s.handle);
     s = Swapchain{};
@@ -167,6 +181,7 @@ void disable_v(bool safe_ctx, const char *fmt, va_list ap) {
   char why[384];
   vsnprintf(why, sizeof why, fmt, ap);
   LOGE("xr: disabled: %s", why);
+  g_pt_active.store(false, std::memory_order_release);  // also on the leak path, where teardown returns early
   teardown(safe_ctx);
   g.phase.store(kDisabled, std::memory_order_release);
 }
@@ -258,6 +273,20 @@ void instance_thread_body() {
   }
   bool refresh = has_ext(exts, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
   if (refresh) enable.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);  // read-only use: log the rates
+  uint32_t pt_version = 0;
+  if (g_want_passthrough.load()) {
+    for (const auto &e : exts)
+      if (strcmp(e.extensionName, XR_FB_PASSTHROUGH_EXTENSION_NAME) == 0) pt_version = e.extensionVersion;
+    if (pt_version != 0) {
+      enable.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+      g.pt_ext = true;
+      LOGI("xr: passthrough: enabling %s v%u", XR_FB_PASSTHROUGH_EXTENSION_NAME, pt_version);
+    } else {
+      LOGW("xr: passthrough: wanted, but the runtime does not offer %s (Meta's runtime hides it without uses-feature "
+           "com.oculus.feature.PASSTHROUGH: patch with --immersive --passthrough); staying opaque",
+           XR_FB_PASSTHROUGH_EXTENSION_NAME);
+    }
+  }
 
   XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
   android.applicationVM = vm;
@@ -293,7 +322,20 @@ void instance_thread_body() {
   }
   if (XR_FAILED(r)) return disable("xrGetSystem: %s", rs(r));
   XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
-  if (XR_SUCCEEDED(g_fn.xrGetSystemProperties(inst, g.system, &sp))) {
+  // XR_FB_passthrough: XrSystemPassthroughProperties2FB from spec version 3, the original struct before.
+  XrSystemPassthroughProperties2FB pt2{XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES2_FB};
+  XrSystemPassthroughPropertiesFB pt1{XR_TYPE_SYSTEM_PASSTHROUGH_PROPERTIES_FB};
+  if (g.pt_ext) sp.next = pt_version >= 3 ? static_cast<void *>(&pt2) : static_cast<void *>(&pt1);
+  r = g_fn.xrGetSystemProperties(inst, g.system, &sp);
+  if (g.pt_ext) {
+    const bool sup = XR_SUCCEEDED(r) && (pt_version >= 3 ? (pt2.capabilities & XR_PASSTHROUGH_CAPABILITY_BIT_FB) != 0
+                                                         : pt1.supportsPassthrough == XR_TRUE);
+    LOGI("xr: passthrough: system %s passthrough (%s 0x%llx)", sup ? "supports" : "does NOT support",
+         pt_version >= 3 ? "capabilities" : "supportsPassthrough",
+         static_cast<unsigned long long>(pt_version >= 3 ? pt2.capabilities : pt1.supportsPassthrough));
+    if (!sup) g.pt_ext = false;  // the extension stays enabled, unused: opaque frames as before
+  }
+  if (XR_SUCCEEDED(r)) {
     LOGI("xr: system '%s' vendor=0x%x max swapchain %ux%u layers=%u tracking orient=%d pos=%d", sp.systemName,
          sp.vendorId, sp.graphicsProperties.maxSwapchainImageWidth, sp.graphicsProperties.maxSwapchainImageHeight,
          sp.graphicsProperties.maxLayerCount, sp.trackingProperties.orientationTracking,
@@ -368,6 +410,42 @@ const char *gl_fmt_name(int64_t f) {
     case GL_RGBA16F: return "RGBA16F";
     default: return "other";
   }
+}
+
+// XR_FB_passthrough, render thread, right after the swapchains: one passthrough feature and one RECONSTRUCTION layer
+// (the full-view camera feed), both running from creation (Meta: "Passthrough" in the native OpenXR docs). Neither
+// touches GL. Any failure destroys what was made and leaves the session opaque.
+void create_passthrough() {
+  if (!g_fn.xrCreatePassthroughFB || !g_fn.xrDestroyPassthroughFB || !g_fn.xrCreatePassthroughLayerFB ||
+      !g_fn.xrDestroyPassthroughLayerFB) {
+    LOGW("xr: passthrough: functions not resolved; staying opaque");
+    return;
+  }
+  XrPassthroughCreateInfoFB pci{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+  pci.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+  XrPassthroughFB pt = XR_NULL_HANDLE;
+  XrResult r = g_fn.xrCreatePassthroughFB(g.session, &pci, &pt);
+  if (XR_FAILED(r)) {
+    LOGW("xr: passthrough: xrCreatePassthroughFB: %s; staying opaque", rs(r));
+    return;
+  }
+  g.pt = pt;
+  XrPassthroughLayerCreateInfoFB lci{XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+  lci.passthrough = pt;
+  lci.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+  lci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+  XrPassthroughLayerFB layer = XR_NULL_HANDLE;
+  r = g_fn.xrCreatePassthroughLayerFB(g.session, &lci, &layer);
+  if (XR_FAILED(r)) {
+    LOGW("xr: passthrough: xrCreatePassthroughLayerFB(RECONSTRUCTION): %s; staying opaque", rs(r));
+    g_fn.xrDestroyPassthroughFB(g.pt);
+    g.pt = XR_NULL_HANDLE;
+    return;
+  }
+  g.pt_layer = layer;
+  g_pt_active.store(true, std::memory_order_release);
+  LOGI("xr: passthrough: ON: feature and RECONSTRUCTION layer running; submitted under the projection layer, which "
+       "now blends by its alpha (XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, premultiplied)");
 }
 
 bool create_session(EGLDisplay dpy, EGLSurface surf) {
@@ -518,6 +596,8 @@ bool create_session(EGLDisplay dpy, EGLSurface surf) {
     LOGI("xr: swapchain eye %d: %dx%d, %u images", eye, s.width, s.height, ni);
   }
 
+  if (g.pt_ext) create_passthrough();  // logs and continues opaque on any failure
+
   if (g_fn.xrEnumerateDisplayRefreshRatesFB && g_fn.xrGetDisplayRefreshRateFB) {
     float rates[16];
     uint32_t nr = 0;
@@ -587,6 +667,21 @@ bool pump_events() {
       case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
         LOGI("xr: reference space change pending (recenter?)");
         break;
+      case XR_TYPE_EVENT_DATA_PASSTHROUGH_STATE_CHANGED_FB: {
+        const XrPassthroughStateChangedFlagsFB f =
+            reinterpret_cast<const XrEventDataPassthroughStateChangedFB *>(&ev)->flags;
+        const bool fatal = (f & (XR_PASSTHROUGH_STATE_CHANGED_NON_RECOVERABLE_ERROR_BIT_FB |
+                                 XR_PASSTHROUGH_STATE_CHANGED_REINIT_REQUIRED_BIT_FB)) != 0;
+        LOGW("xr: passthrough: state changed, flags 0x%llx (%s%s%s%s)", static_cast<unsigned long long>(f),
+             f & XR_PASSTHROUGH_STATE_CHANGED_REINIT_REQUIRED_BIT_FB ? " reinit-required" : "",
+             f & XR_PASSTHROUGH_STATE_CHANGED_NON_RECOVERABLE_ERROR_BIT_FB ? " non-recoverable" : "",
+             f & XR_PASSTHROUGH_STATE_CHANGED_RECOVERABLE_ERROR_BIT_FB ? " recoverable" : "",
+             f & XR_PASSTHROUGH_STATE_CHANGED_RESTORED_ERROR_BIT_FB ? " restored" : "");
+        if (fatal && g_pt_active.exchange(false)) {
+          LOGW("xr: passthrough: OFF after that error; frames are opaque again (the layer is kept until teardown)");
+        }
+        break;
+      }
       default:
         LOGD("xr: event type %d", ev.type);
         break;
@@ -844,8 +939,19 @@ bool end_frame_locked(SplitFrame *f, bool submit_layer) {
   XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                             {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
   XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-  const XrCompositionLayerBaseHeader *layers[1] = {reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer)};
-  uint32_t layer_count = 0;
+  // Passthrough first: layers are composited in array order, so it sits under the projection layer (Meta: "submit a
+  // passthrough layer before the application's projection layer"). It carries no image, hence no space.
+  XrCompositionLayerPassthroughFB pt_layer{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+  const XrCompositionLayerBaseHeader *layers[2] = {};
+  uint32_t n_layers = 0;
+  const bool pt = !failed && g.pt_layer != XR_NULL_HANDLE && passthrough_active();
+  if (pt) {
+    pt_layer.flags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    pt_layer.space = XR_NULL_HANDLE;
+    pt_layer.layerHandle = g.pt_layer;
+    layers[n_layers++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&pt_layer);
+  }
+  uint32_t layer_count = 0;  // projection layers (0 or 1)
   if (submit_layer && !failed && f->ready[0] && f->ready[1]) {
     for (int eye = 0; eye < 2; eye++) {
       pv[eye].pose = f->views[eye].pose;
@@ -858,14 +964,20 @@ bool end_frame_locked(SplitFrame *f, bool submit_layer) {
     layer.space = g.space;
     layer.viewCount = 2;
     layer.views = pv;
+    // Spec: without SOURCE_ALPHA the layer's alpha is ignored (treated as 1). Without UNPREMULTIPLIED the colour is
+    // taken as premultiplied: Unity's blending onto an alpha-0 clear yields premultiplied colour, and route A's colour
+    // key leaves RGB untouched where it lowers alpha (near-black pixels), so premultiplied is the right reading.
+    if (pt) layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+    layers[n_layers++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer);
     layer_count = 1;
   }
   f->ready[0] = f->ready[1] = false;
   XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
   fei.displayTime = f->display_time;
+  // Meta's runtime requires OPAQUE here even with passthrough: the passthrough layer does the blending.
   fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-  fei.layerCount = layer_count;
-  fei.layers = layer_count ? layers : nullptr;
+  fei.layerCount = n_layers;
+  fei.layers = n_layers ? layers : nullptr;
   XrResult r = g_fn.xrEndFrame(g.session, &fei);
   if (failed) {
     if (XR_FAILED(r)) LOGW("xr: xrEndFrame after the failure below also failed: %s", rs(r));
@@ -879,8 +991,9 @@ bool end_frame_locked(SplitFrame *f, bool submit_layer) {
   g.frames++;
   if (layer_count == 1 && !g.first_layer_logged) {
     g.first_layer_logged = true;
-    LOGI("xr: first projection layer submitted (route A, frame %llu, %dx%d per eye)",
-         static_cast<unsigned long long>(g.frames), g.sc[0].width, g.sc[0].height);
+    LOGI("xr: first projection layer submitted (route A, frame %llu, %dx%d per eye%s)",
+         static_cast<unsigned long long>(g.frames), g.sc[0].width, g.sc[0].height,
+         pt ? ", over the passthrough layer, alpha-blended" : ", opaque");
   }
   return layer_count == 1;
 }

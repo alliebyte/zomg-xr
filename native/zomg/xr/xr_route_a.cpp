@@ -29,6 +29,14 @@
 //  - UI sink (debug.zomg.xr.a.uisink, default on): a third, last render pass into a small texture of ours, so the
 //    engine's Screen Space Overlay UI pass, which draws into whatever the last XR pass left bound, misses eye 1 (A1m).
 //  - World scale (debug.zomg.xr.a.worldscale, default 1): game units per metre for the head pose we hand Unity.
+//  - Passthrough (debug.zomg.xr.a.passthrough, default 1; needs an APK patched with --passthrough, else the runtime
+//    doesn't offer XR_FB_passthrough and frames stay opaque): xr_session.cpp submits a passthrough layer under the
+//    projection layer, which then blends by its alpha. Unity's eye images come out opaque where nothing is drawn (A1m
+//    samples: rgba(0,0,0,255)), so by default (debug.zomg.xr.a.passthrough.alpha=key) SubmitCurrentFrame runs a colour
+//    key over each eye image after Unity rendered: one full-screen triangle, alpha-only writes, reading the pixel with
+//    GL_EXT_shader_framebuffer_fetch: alpha = smoothstep(k, k + 8/255, max(r, g, b)) with k from
+//    debug.zomg.xr.a.passthrough.key (0-200, default 4, in 1/255). Near-black becomes see-through. alpha=unity skips
+//    the key and trusts Unity's alpha (to test whether the game's clear can be made alpha 0 instead).
 //
 // Threads: the lifecycle and main-thread provider callbacks run on Unity's main thread (no OpenXR there); the
 // graphics-thread provider runs on Unity's render thread with its EGL context current, where all session,
@@ -135,6 +143,10 @@ bool g_ui_sink = true;  // set in route_a_early_init
 // IPD alike) we give Unity, so the game world is seen as a model at 1/scale size. 1 = no change.
 float g_world_scale = 1.0f;  // set in route_a_early_init
 constexpr int kSinkSize = 256;
+// debug.zomg.xr.a.passthrough (default 1) and its alpha source; all set in route_a_early_init.
+bool g_passthrough = true;
+bool g_pt_key = true;      // debug.zomg.xr.a.passthrough.alpha: key (default) or unity
+int g_pt_key_level = 4;    // debug.zomg.xr.a.passthrough.key, in 1/255
 
 void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void fail(const char *fmt, ...) {
@@ -194,6 +206,11 @@ struct Gfx {
   GLuint sink_gl = 0;
   UnityXRRenderTextureId sink_tex = 0;
   bool sink_ok = false;
+  // Passthrough colour key (debug.zomg.xr.a.passthrough.alpha=key): program and empty VAO in Unity's context.
+  GLuint key_prog = 0, key_vao = 0;
+  GLint key_uniform = -1;
+  bool key_tried = false, key_ok = false, key_logged = false;
+  uint64_t keyed_frames = 0;
   int64_t last_log_ns = 0;
   uint64_t passes_frames = 0;  // frames handed to Unity with the eye render passes (2, + the UI sink)
   double wait_ms_sum = 0;
@@ -285,6 +302,135 @@ uint64_t grid_hash(const Grid &g) {
   return h;
 }
 bool is_magenta(const uint8_t *p) { return p[0] > 240 && p[1] < 16 && p[2] > 240; }
+
+// ---- Passthrough colour key (graphics thread, Unity's context current). See the header comment.
+bool gl_has_ext(const char *name) {
+  GLint n = 0;
+  glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+  for (GLint i = 0; i < n; i++) {
+    const auto *e = reinterpret_cast<const char *>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+    if (e != nullptr && std::strcmp(e, name) == 0) return true;
+  }
+  return false;
+}
+
+GLuint compile(GLenum type, const char *src, const char *what) {
+  GLuint sh = glCreateShader(type);
+  glShaderSource(sh, 1, &src, nullptr);
+  glCompileShader(sh);
+  GLint ok = GL_FALSE;
+  glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+  if (ok != GL_TRUE) {
+    char info[256] = {};
+    glGetShaderInfoLog(sh, sizeof info, nullptr, info);
+    LOGW("xr-a: passthrough key: %s shader failed to compile: %s", what, info);
+    glDeleteShader(sh);
+    return 0;
+  }
+  return sh;
+}
+
+// Lazily, once. On any failure the key stays off (passthrough then shows only where Unity's alpha is below 1).
+void make_key() {
+  gx.key_tried = true;
+  if (!gl_has_ext("GL_EXT_shader_framebuffer_fetch")) {
+    LOGW("xr-a: passthrough key: GL_EXT_shader_framebuffer_fetch missing; no colour key, Unity's alpha is used as is");
+    return;
+  }
+  // Full-screen triangle from gl_VertexID; no attributes.
+  static const char *kVs =
+      "#version 300 es\n"
+      "void main() {\n"
+      "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+      "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+      "}\n";
+  static const char *kFs =
+      "#version 300 es\n"
+      "#extension GL_EXT_shader_framebuffer_fetch : require\n"
+      "precision mediump float;\n"
+      "uniform vec2 u_key;\n"
+      "inout vec4 o_col;\n"
+      "void main() {\n"
+      "  float m = max(o_col.r, max(o_col.g, o_col.b));\n"
+      "  o_col = vec4(o_col.rgb, smoothstep(u_key.x, u_key.y, m));\n"
+      "}\n";
+  GLint prev_prog = 0, prev_vao = 0;
+  glGetIntegerv(GL_CURRENT_PROGRAM, &prev_prog);
+  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &prev_vao);
+  GLuint vs = compile(GL_VERTEX_SHADER, kVs, "vertex"), fs = vs ? compile(GL_FRAGMENT_SHADER, kFs, "fragment") : 0;
+  if (vs == 0 || fs == 0) {
+    if (vs) glDeleteShader(vs);
+    return;
+  }
+  GLuint prog = glCreateProgram();
+  glAttachShader(prog, vs);
+  glAttachShader(prog, fs);
+  glLinkProgram(prog);
+  glDeleteShader(vs);
+  glDeleteShader(fs);
+  GLint ok = GL_FALSE;
+  glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+  if (ok != GL_TRUE) {
+    char info[256] = {};
+    glGetProgramInfoLog(prog, sizeof info, nullptr, info);
+    LOGW("xr-a: passthrough key: program failed to link: %s", info);
+    glDeleteProgram(prog);
+    return;
+  }
+  gx.key_prog = prog;
+  gx.key_uniform = glGetUniformLocation(prog, "u_key");
+  glGenVertexArrays(1, &gx.key_vao);
+  const float lo = static_cast<float>(g_pt_key_level) / 255.0f, hi = static_cast<float>(g_pt_key_level + 8) / 255.0f;
+  glUseProgram(prog);
+  glUniform2f(gx.key_uniform, lo, hi);  // program state: set once
+  glUseProgram(static_cast<GLuint>(prev_prog));
+  glBindVertexArray(static_cast<GLuint>(prev_vao));
+  gx.key_ok = gx.key_uniform >= 0 && gx.key_vao != 0;
+  LOGI("xr-a: passthrough key: %s (framebuffer fetch; alpha = smoothstep(%d/255, %d/255, max(r,g,b)), alpha-only "
+       "writes)",
+       gx.key_ok ? "ready" : "FAILED (no u_key uniform or VAO)", g_pt_key_level, g_pt_key_level + 8);
+}
+
+void free_key() {
+  if (gx.key_prog != 0) glDeleteProgram(gx.key_prog);
+  if (gx.key_vao != 0) glDeleteVertexArrays(1, &gx.key_vao);
+  gx.key_prog = gx.key_vao = 0;
+  gx.key_ok = false;
+}
+
+// One full-screen, alpha-only pass over a texture (after Unity rendered it, before it is released).
+void key_tex(GLuint tex, int w, int h) {
+  GlSave save;
+  GLint prog = 0, vao = 0, vp[4] = {};
+  glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+  glGetIntegerv(GL_VIEWPORT, vp);
+  const GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST),
+                  stencil = glIsEnabled(GL_STENCIL_TEST), cull = glIsEnabled(GL_CULL_FACE),
+                  a2c = glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  attach(tex);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_RASTERIZER_DISCARD);
+  glDisable(GL_BLEND);
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_STENCIL_TEST);
+  glDisable(GL_CULL_FACE);
+  glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+  glViewport(0, 0, w, h);
+  glUseProgram(gx.key_prog);
+  glBindVertexArray(gx.key_vao);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  glBindVertexArray(static_cast<GLuint>(vao));
+  glUseProgram(static_cast<GLuint>(prog));
+  glViewport(vp[0], vp[1], vp[2], vp[3]);
+  blend ? glEnable(GL_BLEND) : glDisable(GL_BLEND);
+  depth ? glEnable(GL_DEPTH_TEST) : glDisable(GL_DEPTH_TEST);
+  stencil ? glEnable(GL_STENCIL_TEST) : glDisable(GL_STENCIL_TEST);
+  cull ? glEnable(GL_CULL_FACE) : glDisable(GL_CULL_FACE);
+  a2c ? glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE) : glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  detach();
+}
 
 // The UI sink (debug.zomg.xr.a.uisink): a kSinkSize^2 RGBA8 GL texture of ours in Unity's context (current here),
 // wrapped like the eye images. Any failure only turns the sink off (2 passes, as before).
@@ -668,6 +814,28 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_submit(UnitySubsystemHandle, voi
          sink_other < 0 ? "" : sink_other == 0 ? "; UI sink not rendered" : sink_varied ? "; UI sink has content (overlay UI)"
                                                                                        : "; UI sink: camera clear only");
   }
+  if (both && g_pt_key && passthrough_active()) {
+    if (!gx.key_tried) make_key();
+    if (gx.key_ok) {
+      for (int eye = 0; eye < 2; eye++) key_tex(gx.img[eye][gx.frame.idx[eye]], gx.sc[eye].width, gx.sc[eye].height);
+      gx.keyed_frames++;
+      // Sampled frames: what the compositor gets after the key (the grid lines above show Unity's own alpha).
+      if (gx.sample_this_frame || !gx.key_logged) {
+        gx.key_logged = true;
+        int clear[2] = {0, 0};
+        unsigned centre_a[2] = {0, 0};
+        for (int eye = 0; eye < 2; eye++) {
+          Grid g;
+          read_grid(eye, &g);
+          for (const auto &px : g.px) clear[eye] += px[3] < 128 ? 1 : 0;
+          centre_a[eye] = g.px[kGrid * kGrid / 2][3];
+        }
+        LOGI("xr-a: passthrough key: frame %" PRIu64 " (keyed frames %" PRIu64 "): see-through cells eye0 %d/25, eye1 "
+             "%d/25; centre alpha %u/%u",
+             gx.passes_frames, gx.keyed_frames, clear[0], clear[1], centre_a[0], centre_a[1]);
+      }
+    }
+  }
   gx.sample_this_frame = false;
   if (split_frame_end(&gx.frame, both)) {
     if (g_layers.fetch_add(1) == 0) LOGI("xr-a: step 4: first projection layer from Unity-rendered textures submitted");
@@ -690,6 +858,8 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_stop(UnitySubsystemHandle, void 
   // The FBO is ours, in Unity's context, which is current here.
   if (gx.fbo != 0) glDeleteFramebuffers(1, &gx.fbo);
   gx.fbo = 0;
+  free_key();
+  gx.key_tried = false;
   return kUnitySubsystemErrorCodeSuccess;
 }
 
@@ -700,7 +870,7 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_mirror_blit(UnitySubsystemHandle
 // ---- Main-thread provider (no OpenXR calls here; atomics only).
 UnitySubsystemErrorCode UNITY_INTERFACE_API main_update_state(UnitySubsystemHandle, void *, UnityXRDisplayState *st) {
   st->focusLost = false;
-  st->displayIsTransparent = false;  // OPAQUE for now; passthrough (M3.1) would make this true
+  st->displayIsTransparent = passthrough_active();  // see-through where our alpha is below 1 (passthrough layer)
   st->contentProtectionEnabled = false;
   st->reprojectionMode = kUnityXRReprojectionModeUnspecified;
   return kUnitySubsystemErrorCodeSuccess;
@@ -1267,10 +1437,28 @@ void route_a_early_init() {
       LOGW("xr-a: debug.zomg.xr.a.worldscale='%s' is not a number in [0.01, 1000]; using 1", ws.c_str());
     }
   }
+  g_passthrough = prop("debug.zomg.xr.a.passthrough") != "0";
+  const std::string pa = prop("debug.zomg.xr.a.passthrough.alpha");
+  g_pt_key = pa != "unity";
+  if (!pa.empty() && pa != "key" && pa != "unity") {
+    LOGW("xr-a: unknown debug.zomg.xr.a.passthrough.alpha='%s' (key|unity); using key", pa.c_str());
+  }
+  const std::string pk = prop("debug.zomg.xr.a.passthrough.key");
+  if (!pk.empty()) {
+    char *end = nullptr;
+    const long v = strtol(pk.c_str(), &end, 10);
+    if (end != pk.c_str() && *end == '\0' && v >= 0 && v <= 200) {
+      g_pt_key_level = static_cast<int>(v);
+    } else {
+      LOGW("xr-a: debug.zomg.xr.a.passthrough.key='%s' is not an integer in [0, 200]; using 4", pk.c_str());
+    }
+  }
+  set_want_passthrough(g_passthrough);  // before on_il2cpp_ready starts the instance thread
   LOGI("xr-a: route A armed: plugin '%s', display '%s', skipPresentToMainScreen=%d, UI sink pass %s "
-       "(debug.zomg.xr.a.uisink), world scale %.3f game units per metre (debug.zomg.xr.a.worldscale); waiting for the "
-       "main menu",
-       kPluginName, kDisplayId, g_skip_present ? 1 : 0, g_ui_sink ? "on" : "off", static_cast<double>(g_world_scale));
+       "(debug.zomg.xr.a.uisink), world scale %.3f game units per metre (debug.zomg.xr.a.worldscale), passthrough %s "
+       "(debug.zomg.xr.a.passthrough; alpha %s, key level %d); waiting for the main menu",
+       kPluginName, kDisplayId, g_skip_present ? 1 : 0, g_ui_sink ? "on" : "off", static_cast<double>(g_world_scale),
+       g_passthrough ? "wanted" : "off", g_pt_key ? "key" : "unity", g_pt_key_level);
   route_a_trace_early_init();  // debug.zomg.xr.a.trace
   route_a_diag_early_init();   // debug.zomg.xr.a.diag
 }

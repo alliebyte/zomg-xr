@@ -469,6 +469,29 @@ def selftest(apk: Path) -> int:
         check("second apply is refused", False)
     except im.AlreadyImmersive:
         check("second apply is refused", True)
+    # --passthrough: one more uses-feature, right after headtracking; only on top of the immersive edit.
+    pt = Doc.parse(out)
+    pt_notes = im.apply_passthrough(pt)
+    pt_out = pt.serialize()
+    root_pt = pt.root()
+    feats = [pt.attr_value(e, "name") for e in pt.child_elements(root_pt, "uses-feature")]
+    check(f"passthrough edit applied ({len(pt_notes)} change)", pt_out != out and len(pt_notes) == 1)
+    check("passthrough uses-feature follows headtracking, required=true",
+          im.PASSTHROUGH_FEATURE in feats and im.HEADTRACKING_FEATURE in feats
+          and feats.index(im.PASSTHROUGH_FEATURE) == feats.index(im.HEADTRACKING_FEATURE) + 1
+          and any(pt.attr_value(e, "required") is True for e in pt.child_elements(root_pt, "uses-feature")
+                  if pt.attr_value(e, "name") == im.PASSTHROUGH_FEATURE))
+    check("passthrough manifest re-parses and re-serialises identically", Doc.parse(pt_out).serialize() == pt_out)
+    try:
+        im.apply_passthrough(Doc.parse(pt_out))
+        check("second passthrough apply is refused", False)
+    except im.AlreadyImmersive:
+        check("second passthrough apply is refused", True)
+    try:
+        im.apply_passthrough(Doc.parse(raw))
+        check("passthrough without the immersive edit is refused", False)
+    except im.ManifestMismatch:
+        check("passthrough without the immersive edit is refused", True)
     android_attrs = [(e, x) for e in edited.iter_elements() for x in e.attrs
                      if x.ns >= 0 and edited.strings[x.ns] == ANDROID_NS]
     check("every android attribute name sits in the resource map",
