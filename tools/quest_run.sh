@@ -349,10 +349,12 @@ fi
 
 N_STOP="$(pcnt 'xr-a: graphics-thread Stop #')"
 N_START="$(pcnt 'xr-a: graphics-thread Start #')"
-N_FATAL="$(pcnt 'Fatal signal|CRASH')"
+N_FATAL="$(pcnt 'Fatal signal| CRASH +:')"
 HAVE_AT=0; [ "${#AT_SORTED[@]}" -gt 0 ] && HAVE_AT=1
 REASONS=""
-[ "$N_DOFF" -gt 0 ] && REASONS="$REASONS doffed;"
+HAVE_SLEEP=0; case " ${AT_SORTED[*]:-} " in *:sleep\ *) HAVE_SLEEP=1 ;; esac
+# A scheduled --at sleep turns the screen off and logs as doffed; that is expected, not a validity problem.
+[ "$N_DOFF" -gt 0 ] && [ "$HAVE_SLEEP" = 0 ] && REASONS="$REASONS doffed;"
 # With --at the pauses/sleeps are intentional, so these three are expected.
 [ "$HAVE_AT" = 0 ] && [ "$N_OFF" -gt 0 ] && REASONS="$REASONS screen-OFF;"
 [ "$HAVE_AT" = 0 ] && [ "$BG_EARLY" = 1 ] && REASONS="$REASONS backgrounded<=5s;"
