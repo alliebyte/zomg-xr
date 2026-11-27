@@ -17,6 +17,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +38,22 @@ static std::atomic<bool> g_want_passthrough{false};
 static std::atomic<bool> g_pt_active{false};
 void set_want_passthrough(bool want) { g_want_passthrough.store(want); }
 bool passthrough_active() { return g_pt_active.load(std::memory_order_acquire); }
+// Frame pacing requests (set_pacing_request), read when each session is created.
+static std::atomic<int> g_perf_level{-1};
+static std::atomic<float> g_refresh_req{0.0f};
+void set_pacing_request(int level, float refresh_hz) {
+  g_perf_level.store(level);
+  g_refresh_req.store(refresh_hz);
+}
+const char *perf_level_name(int level) {
+  switch (level) {
+    case XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT: return "power_savings";
+    case XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT: return "sustained_low";
+    case XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT: return "sustained_high";
+    case XR_PERF_SETTINGS_LEVEL_BOOST_EXT: return "boost";
+    default: return "off";
+  }
+}
 
 namespace {
 
@@ -69,6 +86,7 @@ struct State {
   XrViewConfigurationView views[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
   bool has_opaque = false;
   bool pt_ext = false;  // XR_FB_passthrough enabled on the instance and the system supports it
+  bool perf_ext = false;  // XR_EXT_performance_settings enabled on the instance
   int64_t ready_ns = 0;
 
   // Render thread only.
@@ -86,6 +104,10 @@ struct State {
   bool first_layer_logged = false;
   uint32_t ends = 0;    // xrEndSession calls after STOPPING (split_session_ends)
   uint32_t resets = 0;  // split_reset_session calls that destroyed a session
+  uint32_t sessions = 0;  // sessions created
+  XrResult cpu_result = XR_SUCCESS, gpu_result = XR_SUCCESS;  // last perf level requests
+  uint32_t perf_events = 0;
+  int cpu_notif = -1, gpu_notif = -1;
   ReleaseFn release = nullptr;  // frees the draw callback's GL objects on a safe teardown
   void *release_user = nullptr;
 };
@@ -274,7 +296,14 @@ void instance_thread_body() {
     enable.push_back(req);
   }
   bool refresh = has_ext(exts, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
-  if (refresh) enable.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);  // read-only use: log the rates
+  if (refresh) enable.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);  // log the rates; request one if asked
+  // CPU/GPU performance levels (set_pacing_request), requested on every new session. Enabled only when asked for.
+  if (g_perf_level.load() >= 0 && has_ext(exts, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME)) {
+    enable.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+    g.perf_ext = true;
+  } else if (g_perf_level.load() >= 0) {
+    LOGW("xr: perf: %s not offered by the runtime; CPU/GPU levels stay the system's", XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+  }
   uint32_t pt_version = 0;
   if (g_want_passthrough.load()) {
     for (const auto &e : exts)
@@ -450,6 +479,21 @@ void create_passthrough() {
        "now blends by its alpha (XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT, premultiplied)");
 }
 
+// XR_EXT_performance_settings: the requested level for both domains, on each new session (levels are per session, so
+// a resume's new session starts from the system default again). Logs the results; never fails the session.
+void apply_perf_levels() {
+  const int level = g_perf_level.load();
+  if (level < 0 || !g.perf_ext || !g_fn.xrPerfSettingsSetPerformanceLevelEXT) {
+    if (level >= 0) LOGI("xr: perf: session #%u: no CPU/GPU level requested (extension unavailable)", g.sessions);
+    return;
+  }
+  const auto lv = static_cast<XrPerfSettingsLevelEXT>(level);
+  g.cpu_result = g_fn.xrPerfSettingsSetPerformanceLevelEXT(g.session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, lv);
+  g.gpu_result = g_fn.xrPerfSettingsSetPerformanceLevelEXT(g.session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, lv);
+  LOGI("xr: perf: session #%u: requested CPU %s (%s), GPU %s (%s)", g.sessions, perf_level_name(level),
+       rs(g.cpu_result), perf_level_name(level), rs(g.gpu_result));
+}
+
 bool create_session(EGLDisplay dpy, EGLSurface surf) {
   EglBinding eb;
   eb.save();
@@ -614,7 +658,21 @@ bool create_session(EGLDisplay dpy, EGLSurface surf) {
     }
     g_fn.xrGetDisplayRefreshRateFB(g.session, &cur);
     LOGI("xr: display refresh %.1f Hz (supported:%s)", static_cast<double>(cur), rl.c_str());
+    const float want = g_refresh_req.load();
+    if (want > 0 && g_fn.xrRequestDisplayRefreshRateFB) {
+      bool listed = false;
+      for (uint32_t i = 0; i < nr && i < 16; i++) listed = listed || std::fabs(rates[i] - want) < 0.5f;
+      if (!listed) {
+        LOGW("xr: display refresh: %.1f Hz requested but not supported; left at %.1f Hz", static_cast<double>(want),
+             static_cast<double>(cur));
+      } else {
+        const XrResult rr = g_fn.xrRequestDisplayRefreshRateFB(g.session, want);
+        LOGI("xr: display refresh: requested %.1f Hz: %s", static_cast<double>(want), rs(rr));
+      }
+    }
   }
+  g.sessions++;
+  apply_perf_levels();
   g.phase.store(kSessionCreated, std::memory_order_release);
   return true;
 }
@@ -675,6 +733,32 @@ bool pump_events() {
       case XR_TYPE_EVENT_DATA_EVENTS_LOST:
         LOGW("xr: %u events lost", reinterpret_cast<const XrEventDataEventsLost *>(&ev)->lostEventCount);
         break;
+      case XR_TYPE_EVENT_DATA_PERF_SETTINGS_EXT: {
+        const auto &e = *reinterpret_cast<const XrEventDataPerfSettingsEXT *>(&ev);
+        g.perf_events++;
+        if (e.domain == XR_PERF_SETTINGS_DOMAIN_CPU_EXT) g.cpu_notif = static_cast<int>(e.toLevel);
+        if (e.domain == XR_PERF_SETTINGS_DOMAIN_GPU_EXT) g.gpu_notif = static_cast<int>(e.toLevel);
+        auto nl = [](XrPerfSettingsNotificationLevelEXT l) {
+          return l == XR_PERF_SETTINGS_NOTIF_LEVEL_NORMAL_EXT    ? "normal"
+                 : l == XR_PERF_SETTINGS_NOTIF_LEVEL_WARNING_EXT ? "warning"
+                 : l == XR_PERF_SETTINGS_NOTIF_LEVEL_IMPAIRED_EXT ? "impaired"
+                                                                  : "?";
+        };
+        LOGW("xr: perf: notification #%u: %s %s %s -> %s", g.perf_events,
+             e.domain == XR_PERF_SETTINGS_DOMAIN_CPU_EXT ? "CPU" : e.domain == XR_PERF_SETTINGS_DOMAIN_GPU_EXT ? "GPU" : "?",
+             e.subDomain == XR_PERF_SETTINGS_SUB_DOMAIN_COMPOSITING_EXT ? "compositing"
+             : e.subDomain == XR_PERF_SETTINGS_SUB_DOMAIN_RENDERING_EXT ? "rendering"
+             : e.subDomain == XR_PERF_SETTINGS_SUB_DOMAIN_THERMAL_EXT   ? "thermal"
+                                                                         : "?",
+             nl(e.fromLevel), nl(e.toLevel));
+        break;
+      }
+      case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB: {
+        const auto &e = *reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB *>(&ev);
+        LOGI("xr: display refresh changed: %.1f -> %.1f Hz", static_cast<double>(e.fromDisplayRefreshRate),
+             static_cast<double>(e.toDisplayRefreshRate));
+        break;
+      }
       case XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING:
         LOGI("xr: reference space change pending (recenter?)");
         break;
@@ -1072,6 +1156,24 @@ bool split_context_current() {
 
 uint32_t split_session_ends() { return g.ends; }
 
+PacingInfo split_pacing_info() {
+  PacingInfo p;
+  p.level = g_perf_level.load();
+  if (g.phase.load(std::memory_order_acquire) != kSessionCreated) return p;
+  p.perf_ext = g.perf_ext;
+  p.cpu_result = g.cpu_result;
+  p.gpu_result = g.gpu_result;
+  p.perf_events = g.perf_events;
+  p.cpu_notif = g.cpu_notif;
+  p.gpu_notif = g.gpu_notif;
+  p.sessions = g.sessions;
+  if (g_fn.xrGetDisplayRefreshRateFB && g.session != XR_NULL_HANDLE) {
+    float hz = 0;
+    if (XR_SUCCEEDED(g_fn.xrGetDisplayRefreshRateFB(g.session, &hz))) p.refresh_hz = hz;
+  }
+  return p;
+}
+
 bool swapchain_info(int eye, SwapchainInfo *out) {
   if (eye < 0 || eye > 1 || g.phase.load(std::memory_order_acquire) != kSessionCreated) return false;
   const Swapchain &s = g.sc[eye];
@@ -1094,7 +1196,8 @@ bool split_frame_begin(SplitFrame *f) {
   XrFrameState fs{XR_TYPE_FRAME_STATE};
   int64_t t0 = now_ns();
   XrResult r = g_fn.xrWaitFrame(g.session, &fwi, &fs);
-  f->wait_ns = now_ns() - t0;
+  f->wait_return_ns = now_ns();
+  f->wait_ns = f->wait_return_ns - t0;
   if (XR_FAILED(r)) {
     disable("xrWaitFrame: %s", rs(r));
     return false;
