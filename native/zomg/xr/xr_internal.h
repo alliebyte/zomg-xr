@@ -192,6 +192,17 @@ bool split_frame_end(SplitFrame *f, bool submit_layer);
 // provider callback can run, so no session exists and nothing else touches the state: only the instance is
 // destroyed).
 bool split_disable(const char *reason);
+// Route A, display subsystem Stop (an activity pause, A1n): end and destroy the session with its swapchains, space and
+// passthrough objects, but keep the instance, so the next split_ensure_session creates a fresh session (and swapchains)
+// after Start. before_teardown runs first. Only with the session's EGL context current; otherwise it leaks everything
+// via disable_leak (XR finished) and returns false. True if there was nothing to reset (no session). No frame may be
+// open. Restores Unity's EGL binding. Unity's graphics thread only.
+bool split_reset_session(const char *reason);
+// True if a session exists and its EGL context is the current one. Unity's graphics thread only.
+bool split_context_current();
+// How many times the session has left the running state (xrEndSession after STOPPING) since the instance was made.
+// Route A re-wraps its Unity XR textures when this changes. Unity's graphics thread only.
+uint32_t split_session_ends();
 
 // ---- Pbuffer stand-in for Unity's EGL window surface (xr_egl.cpp)
 // From early_init (probe and session modes). Reads debug.zomg.xr.pbuffer (auto|on|off, default auto) and

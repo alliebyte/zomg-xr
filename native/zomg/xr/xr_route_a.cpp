@@ -37,6 +37,13 @@
 //    GL_EXT_shader_framebuffer_fetch: alpha = smoothstep(k, k + 8/255, max(r, g, b)) with k from
 //    debug.zomg.xr.a.passthrough.key (0-200, default 4, in 1/255). Near-black becomes see-through. alpha=unity skips
 //    the key and trusts Unity's alpha (to test whether the game's clear can be made alpha 0 instead).
+//  - Pause/resume (A1n): Unity stops the display subsystem on an activity pause (graphics-thread Stop, lifecycle Stop)
+//    and starts it again on resume, keeping its EGL context. gfx_stop tears down everything GL-side (the Unity XR
+//    textures via DestroyTexture, the UI sink, the passthrough key; FBOs are never kept) and, by default
+//    (debug.zomg.xr.a.restart=session), the OpenXR session and swapchains (the instance stays). The first
+//    PopulateNextFrameDesc after Start makes a new session and wraps its images again. A context that changed across
+//    the pause ends route A (flat game). An OpenXR session that ends and restarts without a Stop (STOPPING, then READY)
+//    gets its images wrapped again too.
 //
 // Threads: the lifecycle and main-thread provider callbacks run on Unity's main thread (no OpenXR there); the
 // graphics-thread provider runs on Unity's render thread with its EGL context current, where all session,
@@ -147,6 +154,15 @@ constexpr int kSinkSize = 256;
 bool g_passthrough = true;
 bool g_pt_key = true;      // debug.zomg.xr.a.passthrough.alpha: key (default) or unity
 int g_pt_key_level = 4;    // debug.zomg.xr.a.passthrough.key, in 1/255
+// debug.zomg.xr.a.restart: what graphics-thread Stop (activity pause) tears down. session (default): the Unity XR
+// textures, our GL objects, and the OpenXR session with its swapchains (split_reset_session; the instance is kept), so
+// the first PopulateNextFrameDesc after Start makes a new session and wraps its new images. textures: the Unity XR
+// textures and our GL objects only; the session and swapchains survive and their images are wrapped again (to bisect).
+enum class RestartMode { Session, Textures };
+RestartMode g_restart = RestartMode::Session;  // set in route_a_early_init
+// debug.zomg.xr.a.pixelcheck (default 1): the sampled magenta pre-clear and 5x5 readback. 0 = never touch the eye
+// images except for the passthrough key (to bisect a crash that follows a sampled frame).
+bool g_pixel_check = true;  // set in route_a_early_init
 
 void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void fail(const char *fmt, ...) {
@@ -195,7 +211,6 @@ struct Gfx {
   bool first_populate_logged = false, first_submit_logged = false, first_passes_logged = false;
   bool waiting_logged = false;
   // Pixel check: on sampled frames the acquired images are cleared to magenta before Unity renders.
-  GLuint fbo = 0;
   bool sample_this_frame = false;
   int samples_logged = 0;
   // Per-eye staleness: FNV-1a of the 25 samples at the previous check, that check's frame, and the first frame
@@ -211,6 +226,14 @@ struct Gfx {
   GLint key_uniform = -1;
   bool key_tried = false, key_ok = false, key_logged = false;
   uint64_t keyed_frames = 0;
+  // Pause/resume (A1n). The EGL context our own GL objects (sink texture, key program and VAO) were made in: they are
+  // deleted only while it is current, and forgotten otherwise. FBOs are never kept (ScopedFbo).
+  EGLContext gl_ctx = EGL_NO_CONTEXT;
+  int starts = 0;           // graphics-thread Start calls (2+ = restarts after a Stop)
+  int stops = 0;            // graphics-thread Stop calls
+  int wraps = 0;            // make_textures calls that succeeded
+  uint32_t wrap_ends = 0;   // split_session_ends() when the textures were wrapped
+  uint64_t epoch_frames = 0;  // frames handed to Unity since the last graphics-thread Start
   int64_t last_log_ns = 0;
   uint64_t passes_frames = 0;  // frames handed to Unity with the eye render passes (2, + the UI sink)
   double wait_ms_sum = 0;
@@ -245,23 +268,48 @@ struct GlSave {
   }
 };
 
-void attach(GLuint tex) {
-  if (gx.fbo == 0) glGenFramebuffers(1, &gx.fbo);
-  glBindFramebuffer(GL_FRAMEBUFFER, gx.fbo);
-  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-}
+// One FBO of ours per use, made, bound with `tex` as its only attachment, and deleted again in scope (inside a
+// GlSave, which restores Unity's bindings afterwards). No FBO name of ours outlives the call, so none can go stale
+// across a pause/resume or alias a name Unity's FBO cache tracks (A1n: the old long-lived FBO was deleted in
+// graphics-thread Stop and remade after Start; the crash came at about the time of the next sampled frame that reused
+// it, which is suggestive, not proven).
+struct ScopedFbo {
+  GLuint fbo = 0;
+  explicit ScopedFbo(GLuint tex) {
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+  }
+  ~ScopedFbo() {
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);  // GlSave's destructor (outer scope) then rebinds Unity's FBOs
+    if (fbo != 0) glDeleteFramebuffers(1, &fbo);
+  }
+  ScopedFbo(const ScopedFbo &) = delete;
+  ScopedFbo &operator=(const ScopedFbo &) = delete;
+};
 
-void detach() { glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0); }
+// Records the context our long-lived GL objects belong to (all are made on Unity's graphics thread, in its context).
+void note_gl_ctx() {
+  const EGLContext cur = eglGetCurrentContext();
+  if (gx.gl_ctx == EGL_NO_CONTEXT) {
+    gx.gl_ctx = cur;
+  } else if (gx.gl_ctx != cur) {
+    LOGW("xr-a: GL objects made in two EGL contexts (%p, now %p); the older ones are forgotten at the next Stop",
+         gx.gl_ctx, cur);
+    gx.gl_ctx = cur;
+  }
+}
+bool gl_ctx_current() { return gx.gl_ctx != EGL_NO_CONTEXT && eglGetCurrentContext() == gx.gl_ctx; }
 
 void clear_magenta_tex(GLuint tex) {
   GlSave save;
-  attach(tex);
+  ScopedFbo fbo(tex);
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_RASTERIZER_DISCARD);
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glClearColor(1, 0, 1, 1);
   glClear(GL_COLOR_BUFFER_BIT);
-  detach();
 }
 void clear_magenta(int eye) { clear_magenta_tex(gx.img[eye][gx.frame.idx[eye]]); }
 
@@ -276,7 +324,7 @@ void read_grid_tex(GLuint tex, int w, int h, Grid *g) {
   GlSave save;
   for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {
   }  // bounded: a lost/robust context can return errors forever
-  attach(tex);
+  ScopedFbo fbo(tex);
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
   for (int gy = 0; gy < kGrid; gy++) {
     for (int gxi = 0; gxi < kGrid; gxi++) {
@@ -285,7 +333,6 @@ void read_grid_tex(GLuint tex, int w, int h, Grid *g) {
     }
   }
   g->gl_error = glGetError() != GL_NO_ERROR;
-  detach();
 }
 void read_grid(int eye, Grid *g) {
   read_grid_tex(gx.img[eye][gx.frame.idx[eye]], gx.sc[eye].width, gx.sc[eye].height, g);
@@ -377,6 +424,7 @@ void make_key() {
     glDeleteProgram(prog);
     return;
   }
+  note_gl_ctx();
   gx.key_prog = prog;
   gx.key_uniform = glGetUniformLocation(prog, "u_key");
   glGenVertexArrays(1, &gx.key_vao);
@@ -391,16 +439,26 @@ void make_key() {
        gx.key_ok ? "ready" : "FAILED (no u_key uniform or VAO)", g_pt_key_level, g_pt_key_level + 8);
 }
 
+// Only in the context the key was made in; otherwise the names are forgotten (deleting them in another context could
+// free that context's objects). Always leaves the key off and ready to be made again (key_tried = false).
 void free_key() {
-  if (gx.key_prog != 0) glDeleteProgram(gx.key_prog);
-  if (gx.key_vao != 0) glDeleteVertexArrays(1, &gx.key_vao);
+  if (gl_ctx_current()) {
+    if (gx.key_prog != 0) glDeleteProgram(gx.key_prog);
+    if (gx.key_vao != 0) glDeleteVertexArrays(1, &gx.key_vao);
+  } else if (gx.key_prog != 0 || gx.key_vao != 0) {
+    LOGW("xr-a: passthrough key: EGL context changed (%p -> %p); forgetting program %u and VAO %u", gx.gl_ctx,
+         eglGetCurrentContext(), gx.key_prog, gx.key_vao);
+  }
   gx.key_prog = gx.key_vao = 0;
+  gx.key_uniform = -1;
   gx.key_ok = false;
+  gx.key_tried = false;
 }
 
 // One full-screen, alpha-only pass over a texture (after Unity rendered it, before it is released).
 void key_tex(GLuint tex, int w, int h) {
   GlSave save;
+  ScopedFbo fbo(tex);
   GLint prog = 0, vao = 0, vp[4] = {};
   glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
   glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
@@ -408,7 +466,6 @@ void key_tex(GLuint tex, int w, int h) {
   const GLboolean blend = glIsEnabled(GL_BLEND), depth = glIsEnabled(GL_DEPTH_TEST),
                   stencil = glIsEnabled(GL_STENCIL_TEST), cull = glIsEnabled(GL_CULL_FACE),
                   a2c = glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
-  attach(tex);
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_RASTERIZER_DISCARD);
   glDisable(GL_BLEND);
@@ -429,7 +486,6 @@ void key_tex(GLuint tex, int w, int h) {
   stencil ? glEnable(GL_STENCIL_TEST) : glDisable(GL_STENCIL_TEST);
   cull ? glEnable(GL_CULL_FACE) : glDisable(GL_CULL_FACE);
   a2c ? glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE) : glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
-  detach();
 }
 
 // The UI sink (debug.zomg.xr.a.uisink): a kSinkSize^2 RGBA8 GL texture of ours in Unity's context (current here),
@@ -440,6 +496,7 @@ void make_sink() {
   for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {
   }
   glGenTextures(1, &gx.sink_gl);
+  note_gl_ctx();
   glBindTexture(GL_TEXTURE_2D, gx.sink_gl);
   glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kSinkSize, kSinkSize);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -516,10 +573,13 @@ bool make_textures() {
     }
   }
   gx.textures_made = true;
+  gx.wraps++;
+  gx.wrap_ends = split_session_ends();
   if (g_ui_sink) make_sink();
-  LOGI("xr-a: step 4: wrapped the swapchain images as Unity XR textures: eye0 %u x %dx%d, eye1 %u x %dx%d, "
-       "format 0x%" PRIx64 "%s; ids eye0[0]=%u eye1[0]=%u",
-       gx.count[0], gx.sc[0].width, gx.sc[0].height, gx.count[1], gx.sc[1].width, gx.sc[1].height, gx.sc[0].format,
+  LOGI("xr-a: step 4: wrapped the swapchain images as Unity XR textures (wrap #%d, graphics-thread Start #%d): eye0 "
+       "%u x %dx%d, eye1 %u x %dx%d, format 0x%" PRIx64 "%s; ids eye0[0]=%u eye1[0]=%u",
+       gx.wraps, gx.starts, gx.count[0], gx.sc[0].width, gx.sc[0].height, gx.count[1], gx.sc[1].width, gx.sc[1].height,
+       gx.sc[0].format,
        gx.sc[0].format != GL_SRGB8_ALPHA8 ? " (UNORM; sRGB flag off)"
        : g_srgb_flag_off.load()           ? " (sRGB swapchain; sRGB flag OFF: srgb-noflag)"
                                           : " (sRGB flag set)",
@@ -527,10 +587,16 @@ bool make_textures() {
   return true;
 }
 
-// split_ensure_session's before_teardown: Unity's graphics thread, inside one of our provider callbacks, with
-// the session's (= Unity's) EGL context current, right before xr_session destroys the swapchains and with them
-// the GL images our Unity textures wrap. DestroyTexture is documented as safe on the gfx thread
-// (IUnityXRDisplay.h). Not called on the leak path: the images then stay valid, and so do Unity's textures.
+// Ends the texture handshake with Unity: DestroyTexture for every Unity XR texture we made (eye images and the UI
+// sink), then our sink GL texture (only in the context it was made in). Idempotent; textures_made = false, so the next
+// PopulateNextFrameDesc wraps the swapchain images again. Unity's graphics thread, inside one of our provider callbacks
+// (DestroyTexture is documented as safe on the gfx thread, IUnityXRDisplay.h). Called:
+//  - as split_ensure_session's before_teardown, right before xr_session destroys the swapchains (and with them the GL
+//    images our Unity textures wrap), with the session's (= Unity's) context current. Not on the leak path: the images
+//    then stay valid, and so do Unity's textures;
+//  - from graphics-thread Stop ("Do tear down here", IUnityXRDisplay.h), so nothing Unity built for our textures
+//    survives a Stop/Start (pause/resume, A1n);
+//  - from PopulateNextFrameDesc when the session ended and restarted since the wrap (split_session_ends changed).
 void destroy_unity_textures(void *) {
   int n = 0, bad = 0;
   for (int eye = 0; eye < 2; eye++) {
@@ -553,10 +619,18 @@ void destroy_unity_textures(void *) {
       bad++;
     }
   }
-  if (gx.sink_gl != 0) glDeleteTextures(1, &gx.sink_gl);  // ours, in Unity's (= the session's) context
+  if (gx.sink_gl != 0) {
+    if (gl_ctx_current()) {
+      glDeleteTextures(1, &gx.sink_gl);  // ours, in Unity's (= the session's) context
+    } else {
+      LOGW("xr-a: UI sink: EGL context changed (%p -> %p); forgetting GL texture %u", gx.gl_ctx, eglGetCurrentContext(),
+           gx.sink_gl);
+    }
+  }
   gx.sink_gl = 0;
   gx.textures_made = false;
-  LOGI("xr-a: destroyed %d Unity XR texture(s) before the swapchains (%d failed)", n, bad);
+  if (n + bad > 0) LOGI("xr-a: destroyed %d Unity XR texture(s) (%d failed); they are wrapped again before the next "
+                        "frame with XR passes", n, bad);
 }
 
 void fill_passes(UnityXRNextFrameDesc *next) {
@@ -614,6 +688,19 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_start(UnitySubsystemHandle, void
   caps->invalidateRenderStateAfterEachCallback = true;  // the runtime and our pixel check touch GL state
   caps->skipPresentToMainScreen = g_skip_present;
   g_gfx_started = true;
+  gx.starts++;
+  // A new epoch: per-Start sampling (frames 1-3 again) and staleness checks restart, so a resume logs pixel checks
+  // and the "first frame handed to Unity" line again.
+  gx.epoch_frames = 0;
+  gx.samples_logged = 0;  // each epoch gets its own pixel-check log budget
+  gx.first_passes_logged = false;
+  for (int eye = 0; eye < 2; eye++) gx.prev_hash[eye] = gx.prev_frame[eye] = gx.same_since[eye] = 0;
+  if (gx.starts > 1) {
+    LOGI("xr-a: graphics-thread Start #%d (restart after Stop #%d; restart mode %s): textures wrapped=%d, session "
+         "context current=%d",
+         gx.starts, gx.stops, g_restart == RestartMode::Session ? "session" : "textures", gx.textures_made ? 1 : 0,
+         split_context_current() ? 1 : 0);
+  }
   char name[32] = {};
   pthread_getname_np(pthread_self(), name, sizeof name);
   const auto *ver = reinterpret_cast<const char *>(glGetString(GL_VERSION));
@@ -677,6 +764,19 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_populate(UnitySubsystemHandle, v
     }
     return kUnitySubsystemErrorCodeSuccess;
   }
+  // After a Stop/Start (pause/resume) Unity may have made a new EGL context: never wrap the session's GL images (names
+  // of the old context) in it. Route A then fails cleanly (flat game): split_disable leaks the old objects.
+  if (!split_context_current()) {
+    fail("Unity's EGL context %p is not the OpenXR session's (changed across a pause/resume?)", eglGetCurrentContext());
+    return kUnitySubsystemErrorCodeSuccess;
+  }
+  // The session ended and restarted (STOPPING, later READY) without a Stop/Start of the display subsystem (e.g. the
+  // headset was taken off): hand Unity freshly wrapped textures rather than ones from before the session ended.
+  if (gx.textures_made && gx.wrap_ends != split_session_ends()) {
+    LOGI("xr-a: the OpenXR session ended (end #%u) since wrap #%d; wrapping the swapchain images again",
+         split_session_ends(), gx.wraps);
+    destroy_unity_textures(nullptr);
+  }
   if (!gx.textures_made && !make_textures()) return kUnitySubsystemErrorCodeSuccess;
   if (!split_frame_begin(&gx.frame)) {
     if (xr_finished()) fail("OpenXR stopped or failed (see the 'xr:' lines above)");
@@ -690,9 +790,12 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_populate(UnitySubsystemHandle, v
     return kUnitySubsystemErrorCodeSuccess;
   }
   const uint64_t f = gx.passes_frames + 1;
-  // Frames 1-3, then two consecutive frames every 600 (f % 600 == 0 and 1). With 3 images per swapchain a lone
-  // f % 600 == 0 sample always hits the same image index (A1m: image 2 every time); the pair covers two indices.
-  gx.sample_this_frame = gx.samples_logged < 64 && (f <= 3 || f % 600 == 0 || f % 600 == 1);  // no magenta pre-clear after the cap
+  gx.epoch_frames++;
+  // Frames 1-3 after each graphics-thread Start, then two consecutive frames every 600 (f % 600 == 0 and 1). With 3
+  // images per swapchain a lone f % 600 == 0 sample always hits the same image index (A1m: image 2 every time); the
+  // pair covers two indices. No magenta pre-clear after the cap, or with debug.zomg.xr.a.pixelcheck=0.
+  gx.sample_this_frame =
+      g_pixel_check && gx.samples_logged < 64 && (gx.epoch_frames <= 3 || f % 600 == 0 || f % 600 == 1);
   if (gx.sample_this_frame) {
     clear_magenta(0);
     clear_magenta(1);
@@ -845,21 +948,40 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_submit(UnitySubsystemHandle, voi
   return kUnitySubsystemErrorCodeSuccess;
 }
 
+// Unity calls this on an activity pause (A1n: Guardian's ClearActivity) and again Start on resume, with the subsystem
+// otherwise unchanged; IUnityXRDisplay.h: "PopulateNextFrameDesc won't be called again until after Start. Do tear down
+// here." So everything Unity or we built on the GL side goes now, and is rebuilt by the first PopulateNextFrameDesc
+// after Start: the Unity XR textures (and with them whatever Unity allocated for them: depth buffers, FBOs, render
+// pass descriptors), the UI sink, the passthrough key, and (restart mode session, the default) the OpenXR session and
+// swapchains. Any failure here ends route A cleanly (flat game), never a crash.
 UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_stop(UnitySubsystemHandle, void *) {
-  LOGI("xr-a: graphics-thread Stop (populate=%" PRIu64 " submit=%" PRIu64 ")", g_populate.load(), g_submit.load());
+  gx.stops++;
+  const EGLContext cur = eglGetCurrentContext();
+  LOGI("xr-a: graphics-thread Stop #%d (populate=%" PRIu64 " submit=%" PRIu64 ", EGL context %p, session context "
+       "current=%d)",
+       gx.stops, g_populate.load(), g_submit.load(), cur, split_context_current() ? 1 : 0);
   if (gx.frame.open) split_frame_end(&gx.frame, false);
+  gx.sample_this_frame = false;
   // After a failure the game thread stops the subsystem, so PopulateNextFrameDesc may never run again to end our
-  // OpenXR use: do it here (Unity's context is current, no frame is open). That destroys the Unity textures
-  // first (destroy_unity_textures), then the swapchains, session and instance, or leaks them if the context
-  // changed. Without a failure, the Unity textures still wrap the swapchain images and we keep both.
+  // OpenXR use: do it here (no frame is open). That destroys the Unity textures first (destroy_unity_textures), then
+  // the swapchains, session and instance, or leaks them if the context changed.
   if (g_failed.load() && !gx.split_disabled) {
     gx.split_disabled = split_disable("route A failed (see the 'xr-a: FAILED' line); graphics-thread Stop");
   }
-  // The FBO is ours, in Unity's context, which is current here.
-  if (gx.fbo != 0) glDeleteFramebuffers(1, &gx.fbo);
-  gx.fbo = 0;
+  destroy_unity_textures(nullptr);  // idempotent: a no-op if split_disable already ran it
   free_key();
-  gx.key_tried = false;
+  if (!g_failed.load() && !xr_finished() && g_restart == RestartMode::Session) {
+    if (!split_reset_session("display subsystem graphics-thread Stop")) {
+      // Leaked (context not the session's), so XR is finished: the game thread stops the subsystem, flat game.
+      fail("could not reset the OpenXR session at graphics-thread Stop (see the 'xr: disabled' line)");
+      gx.split_disabled = true;  // split_reset_session already ended our OpenXR use
+    }
+  }
+  gx.gl_ctx = EGL_NO_CONTEXT;  // every GL object of ours is gone or forgotten
+  LOGI("xr-a: graphics-thread Stop #%d done: Unity XR textures and our GL objects released; %s", gx.stops,
+       g_failed.load() || xr_finished() ? "XR is off"
+       : g_restart == RestartMode::Session ? "OpenXR session reset (instance kept); rebuilt after Start"
+                                           : "OpenXR session and swapchains kept; images wrapped again after Start");
   return kUnitySubsystemErrorCodeSuccess;
 }
 
@@ -1453,12 +1575,20 @@ void route_a_early_init() {
       LOGW("xr-a: debug.zomg.xr.a.passthrough.key='%s' is not an integer in [0, 200]; using 4", pk.c_str());
     }
   }
+  const std::string rm = prop("debug.zomg.xr.a.restart");
+  g_restart = rm == "textures" ? RestartMode::Textures : RestartMode::Session;
+  if (!rm.empty() && rm != "session" && rm != "textures") {
+    LOGW("xr-a: unknown debug.zomg.xr.a.restart='%s' (session|textures); using session", rm.c_str());
+  }
+  g_pixel_check = prop("debug.zomg.xr.a.pixelcheck") != "0";
   set_want_passthrough(g_passthrough);  // before on_il2cpp_ready starts the instance thread
   LOGI("xr-a: route A armed: plugin '%s', display '%s', skipPresentToMainScreen=%d, UI sink pass %s "
        "(debug.zomg.xr.a.uisink), world scale %.3f game units per metre (debug.zomg.xr.a.worldscale), passthrough %s "
-       "(debug.zomg.xr.a.passthrough; alpha %s, key level %d); waiting for the main menu",
+       "(debug.zomg.xr.a.passthrough; alpha %s, key level %d), restart on Stop: %s (debug.zomg.xr.a.restart), pixel "
+       "check %s (debug.zomg.xr.a.pixelcheck); waiting for the main menu",
        kPluginName, kDisplayId, g_skip_present ? 1 : 0, g_ui_sink ? "on" : "off", static_cast<double>(g_world_scale),
-       g_passthrough ? "wanted" : "off", g_pt_key ? "key" : "unity", g_pt_key_level);
+       g_passthrough ? "wanted" : "off", g_pt_key ? "key" : "unity", g_pt_key_level,
+       g_restart == RestartMode::Session ? "session" : "textures", g_pixel_check ? "on" : "off");
   route_a_trace_early_init();  // debug.zomg.xr.a.trace
   route_a_diag_early_init();   // debug.zomg.xr.a.diag
 }

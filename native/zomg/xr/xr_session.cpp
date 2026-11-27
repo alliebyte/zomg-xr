@@ -84,6 +84,8 @@ struct State {
   bool running = false;
   uint64_t frames = 0;
   bool first_layer_logged = false;
+  uint32_t ends = 0;    // xrEndSession calls after STOPPING (split_session_ends)
+  uint32_t resets = 0;  // split_reset_session calls that destroyed a session
   ReleaseFn release = nullptr;  // frees the draw callback's GL objects on a safe teardown
   void *release_user = nullptr;
 };
@@ -630,6 +632,14 @@ bool pump_events() {
     switch (ev.type) {
       case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
         const auto &e = *reinterpret_cast<const XrEventDataSessionStateChanged *>(&ev);
+        if (e.session != g.session) {  // queued for a session split_reset_session already destroyed
+          LOGI("xr: ignoring a state change to %s for an earlier session", state_name(e.state));
+          break;
+        }
+        if (e.state == XR_SESSION_STATE_READY && g.sstate != XR_SESSION_STATE_IDLE) {  // e.g. a reused handle value
+          LOGI("xr: ignoring READY while in %s", state_name(g.sstate));
+          break;
+        }
         LOGI("xr: session state %s -> %s (frames=%llu)", state_name(g.sstate), state_name(e.state),
              static_cast<unsigned long long>(g.frames));
         g.sstate = e.state;
@@ -646,7 +656,8 @@ bool pump_events() {
         } else if (e.state == XR_SESSION_STATE_STOPPING) {
           XrResult er = g_fn.xrEndSession(g.session);
           g.running = false;
-          LOGI("xr: session ended (%s)", rs(er));
+          g.ends++;
+          LOGI("xr: session ended (%s; end #%u)", rs(er), g.ends);
         } else if (e.state == XR_SESSION_STATE_LOSS_PENDING) {
           disable("session loss pending");
           return false;
@@ -1027,6 +1038,39 @@ bool split_disable(const char *reason) {
   }
   return true;
 }
+
+bool split_reset_session(const char *reason) {
+  int ph = g.phase.load(std::memory_order_acquire);
+  // No session yet (instance still starting, or ready): nothing to reset; never touch g while the instance thread owns it.
+  if (ph == kIdle || ph == kInstanceStarting || ph == kInstanceReady) return true;
+  if (ph != kSessionCreated) return false;  // finished, or the instance thread still owns g
+  SplitGuard guard;
+  if (!session_ctx_current()) {
+    disable_leak("%s: cannot reset the session, Unity's EGL context is not the session's (%p -> %p)", reason, g.ctx,
+                 eglGetCurrentContext());
+    return false;
+  }
+  LOGI("xr: resetting the session (%s): state %s, running=%d, frames=%llu; destroying the session, swapchains, space "
+       "and passthrough, keeping the instance",
+       reason, state_name(g.sstate), g.running ? 1 : 0, static_cast<unsigned long long>(g.frames));
+  destroy_session_objects();  // g.release (route A's before_teardown) first; xrEndSession only if still running
+  g.dpy = EGL_NO_DISPLAY;
+  g.ctx = EGL_NO_CONTEXT;
+  g.sstate = XR_SESSION_STATE_UNKNOWN;
+  g.format = 0;
+  g.first_layer_logged = false;
+  g.resets++;
+  // The instance stays ready: the next split_ensure_session creates a new session with the then-current context.
+  g.phase.store(kInstanceReady, std::memory_order_release);
+  LOGI("xr: session reset #%u done; a new session is created on the next frame after Start", g.resets);
+  return true;
+}
+
+bool split_context_current() {
+  return g.phase.load(std::memory_order_acquire) == kSessionCreated && session_ctx_current();
+}
+
+uint32_t split_session_ends() { return g.ends; }
 
 bool swapchain_info(int eye, SwapchainInfo *out) {
   if (eye < 0 || eye > 1 || g.phase.load(std::memory_order_acquire) != kSessionCreated) return false;
