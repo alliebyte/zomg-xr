@@ -37,13 +37,8 @@ Opt-in --xr-provider (dev, M2.2 prototype A; needs --immersive and a full patch,
   base.apk
     assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json  <- NEW file, our own content: declares
                                      a Unity XR display subsystem "zomg-display" provided by libzomg.so
-                                     (libraryName "zomg"). No existing entry is changed; boot.config is untouched (unless --gles).
+                                     (libraryName "zomg"). No existing entry is changed; boot.config is untouched.
                                      The provider only registers at runtime with debug.zomg.xr=a.
-Opt-in --gles (full patch, not --split-only):
-  base.apk
-    assets/bin/Data/boot.config   <- the one entry is rewritten: key "force-gles" is set (added if missing), same
-                                     compression as the original. Unity then starts on GLES3 without the
-                                     "-e unity -force-gles" intent extra. Idempotent; fails if boot.config is absent.
   Self-test of the editor: python3 tools/axml.py --selftest <path to base.apk>
 """
 from __future__ import annotations
@@ -153,33 +148,8 @@ def edit_base_manifest(src: Path, passthrough: bool = False) -> tuple[bytes, lis
     return doc.serialize(), notes
 
 
-BOOT_CONFIG_ENTRY = "assets/bin/Data/boot.config"
-GLES_KEY = "force-gles"
-
-
-def gles_boot_config(raw: bytes) -> tuple[bytes, str]:
-    """Return boot.config with `force-gles=1` set (key=value lines), and a log note. Idempotent."""
-    text = raw.decode("utf-8")
-    nl = "\r\n" if "\r\n" in text else "\n"
-    lines = text.splitlines()
-    out, found = [], False
-    for ln in lines:
-        if ln.split("=", 1)[0].strip() == GLES_KEY:
-            if not found:
-                out.append(f"{GLES_KEY}=1")
-            found = True
-        else:
-            out.append(ln)
-    note = f"{GLES_KEY} {'rewritten' if found else 'added'}; {len(lines)} lines read"
-    if not found:
-        out.append(f"{GLES_KEY}=1")
-    return (nl.join(out) + nl).encode("utf-8"), note
-
-
-def write_base_with_manifest(src: Path, dst: Path, manifest: bytes | None, new_entries: dict[str, bytes] | None = None,
-                             gles: bool = False) -> None:
-    """Copy base.apk with AndroidManifest.xml replaced (if given) and, with `gles`, boot.config rewritten,
-    then append `new_entries` (new files only)."""
+def write_base_with_manifest(src: Path, dst: Path, manifest: bytes, new_entries: dict[str, bytes] | None = None) -> None:
+    """Copy base.apk with only AndroidManifest.xml replaced, then append `new_entries` (new files only)."""
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
         names = set(zin.namelist())
         for name in new_entries or {}:
@@ -188,13 +158,8 @@ def write_base_with_manifest(src: Path, dst: Path, manifest: bytes | None, new_e
         for info in zin.infolist():
             if info.filename.startswith("META-INF/") and info.filename.split(".")[-1] in ("SF", "RSA", "EC", "DSA", "MF"):
                 continue
-            data = manifest if (manifest is not None and info.filename == "AndroidManifest.xml") else zin.read(info)
-            if gles and info.filename == BOOT_CONFIG_ENTRY:
-                data, note = gles_boot_config(data)
-                print(f"gles: {BOOT_CONFIG_ENTRY}: {note}")
+            data = manifest if info.filename == "AndroidManifest.xml" else zin.read(info)
             zout.writestr(info, data, compress_type=info.compress_type)
-        if gles and BOOT_CONFIG_ENTRY not in names:
-            sys.exit(f"--gles: {BOOT_CONFIG_ENTRY} not found in {src}")
         for name, data in (new_entries or {}).items():
             # Stored, like the game's own JSON files under assets/bin/Data/; fixed timestamp for reproducible output.
             info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
@@ -234,9 +199,6 @@ def main() -> None:
                     help="opt-in (needs --immersive, full patch): also declare uses-feature "
                          "com.oculus.feature.PASSTHROUGH (required), so Meta's runtime offers XR_FB_passthrough "
                          "(route A's passthrough background, debug.zomg.xr.a.passthrough)")
-    ap.add_argument("--gles", action="store_true",
-                    help="opt-in (full patch): set force-gles=1 in base.apk's assets/bin/Data/boot.config so Unity "
-                         "starts on GLES3 without the '-e unity -force-gles' intent extra (route A needs GLES)")
     ap.add_argument("--cache", type=Path, default=ROOT / "build/cache", help="download cache for --immersive")
     ap.add_argument("--keys", type=Path, default=ROOT / "keys")
     args = ap.parse_args()
@@ -258,9 +220,6 @@ def main() -> None:
         sys.exit("--passthrough needs --immersive (passthrough is an OpenXR feature of the immersive app)")
     if args.passthrough and args.split_only:
         sys.exit("--passthrough changes base.apk's manifest; run a full patch (without --split-only)")
-
-    if args.gles and args.split_only:
-        sys.exit("--gles changes base.apk; run a full patch (without --split-only)")
 
     extra_libs: dict[str, Path] = {}
     if args.immersive:
@@ -286,10 +245,9 @@ def main() -> None:
         sign(tools, work / SPLIT_NAME, results[SPLIT_NAME], ks, pw_file, align=True)
         if not args.split_only:
             results["base.apk"] = work / "signed-base.apk"
-            if manifest is not None or args.gles:
+            if manifest is not None:
                 new_entries = {XR_PROVIDER_ENTRY: XR_PROVIDER_MANIFEST} if args.xr_provider else None
-                write_base_with_manifest(args.apk_dir / "base.apk", work / "base.apk",
-                                         manifest[0] if manifest else None, new_entries, gles=args.gles)
+                write_base_with_manifest(args.apk_dir / "base.apk", work / "base.apk", manifest[0], new_entries)
                 sign(tools, work / "base.apk", results["base.apk"], ks, pw_file, align=True)
             else:
                 sign(tools, args.apk_dir / "base.apk", results["base.apk"], ks, pw_file, align=False)
