@@ -24,6 +24,7 @@ Target: BTD6 **v57.4** until the project is stable and feature-complete (M7). Ea
 - [ ] 2.3 OpenXR instance and session on the game's graphics context (GLES3 or Vulkan)
 - [ ] 2.4 Swapchains show a test pattern in both eyes
 - [ ] 2.5 Game camera rendered per eye at the head pose; stable frame pacing
+- [ ] 2.6 Patcher `--gles`: persistent GLES so launcher launches enter VR (Vulkan stays flat until 3.5; user decision 2026-11-27)
 
 ## M3: Mixed-reality diorama
 **Done when:** the map sits on a real table in passthrough, at a comfortable scale, rendered from the user's view.
@@ -31,6 +32,7 @@ Target: BTD6 **v57.4** until the project is stable and feature-complete (M7). Ea
 - [ ] 3.2 Diorama transform: game world scaled to about 1 m and placed in room space
 - [ ] 3.3 Placement UX: pick a table surface, move, rotate and scale; persisted with spatial anchors
 - [ ] 3.4 Performance: holds 72 Hz in late rounds; resolution and foveation tuning
+- [ ] 3.5 Vulkan display provider (`XR_KHR_vulkan_enable2`, Unity Vulkan init interception); retires the forced GLES of 2.6
 
 ## M4: Input
 **Done when:** a full round can be played with hands or controllers alone.
