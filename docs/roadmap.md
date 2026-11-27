@@ -24,7 +24,7 @@ Target: BTD6 **v57.4** until the project is stable and feature-complete (M7). Ea
 - [ ] 2.3 OpenXR instance and session on the game's graphics context (GLES3 or Vulkan)
 - [ ] 2.4 Swapchains show a test pattern in both eyes
 - [ ] 2.5 Game camera rendered per eye at the head pose; stable frame pacing
-- [ ] 2.6 Patcher `--gles`: persistent GLES so launcher launches enter VR (Vulkan stays flat until 3.5; user decision 2026-11-27)
+- [ ] 2.6 Persistent GLES without adb extras, so launcher launches enter VR: native hook adds `-force-gles` to Unity's launch arguments (boot.config key is ignored, A3a). Interim; Vulkan provider 3.5 is the target (user, 2026-11-27)
 
 ## M3: Mixed-reality diorama
 **Done when:** the map sits on a real table in passthrough, at a comfortable scale, rendered from the user's view.
