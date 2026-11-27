@@ -37,6 +37,10 @@ extern std::atomic<uint64_t> g_other_swaps;  // from any other thread (HWUI Rend
 // Never leaves a pending Java exception. Returns false if there is no JavaVM.
 bool capture_jni_early();
 JavaVM *java_vm();
+// Global ref to UnityPlayer captured by capture_jni_early(), or nullptr.
+jclass unity_player_class();
+// Makes Unity start on GLES3 (xr_forcegles.cpp). Call inside the proxy's JNI_OnLoad, after capture_jni_early().
+void force_gles_early();
 // New global ref to UnityPlayer.currentActivity, or nullptr (not set yet, or lookup failed).
 // `env` must belong to the calling, attached thread. Never leaves a pending exception.
 jobject activity_global_ref(JNIEnv *env);

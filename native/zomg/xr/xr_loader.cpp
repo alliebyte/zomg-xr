@@ -94,6 +94,7 @@ bool capture_jni_early() {
 }
 
 JavaVM *java_vm() { return g_vm; }
+jclass unity_player_class() { return g_unity_player; }
 
 jobject activity_global_ref(JNIEnv *env) {
   if (env == nullptr) return nullptr;
