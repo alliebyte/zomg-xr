@@ -24,7 +24,11 @@
 //    projection layer. A sampled frame is pre-cleared to magenta and a 5x5 pixel grid per eye read back after
 //    Unity rendered: anything but magenta means Unity drew into our swapchain. The swapchain colour format follows
 //    the project's colour space (choose_swapchain_format; debug.zomg.xr.a.format). xr_route_a_diag.cpp logs the
-//    cameras and URP's XR layout decisions (debug.zomg.xr.a.diag).
+//    cameras and URP's XR layout decisions (debug.zomg.xr.a.diag). The pixel check gives a verdict per eye and flags an
+//    eye whose 25 samples match its previous check (redrawn identically: not head-tracked).
+//  - UI sink (debug.zomg.xr.a.uisink, default on): a third, last render pass into a small texture of ours, so the
+//    engine's Screen Space Overlay UI pass, which draws into whatever the last XR pass left bound, misses eye 1 (A1m).
+//  - World scale (debug.zomg.xr.a.worldscale, default 1): game units per metre for the head pose we hand Unity.
 //
 // Threads: the lifecycle and main-thread provider callbacks run on Unity's main thread (no OpenXR there); the
 // graphics-thread provider runs on Unity's render thread with its EGL context current, where all session,
@@ -117,6 +121,20 @@ bool g_skip_present = true;         // debug.zomg.xr.a.skippresent (default 1)
 enum class FormatMode { Auto, Unorm, Srgb, SrgbNoFlag };
 FormatMode g_format_mode = FormatMode::Auto;  // set in route_a_early_init, before our threads exist
 std::atomic<bool> g_srgb_flag_off{false};      // set before Create; read in make_textures (graphics thread)
+// debug.zomg.xr.a.uisink (default 1): hand Unity a third, last render pass into a small texture of ours that nothing
+// displays. With an XR display active, URP leaves Screen Space Overlay UI to the engine (AdjustUIOverlayOwnership:
+// "the overlay should not be visible in HMD eyes, only when mirroring"), and URP's mirror view is compiled out on
+// Android (XRMirrorView.RenderMirrorView returns early there). The engine then draws that UI into whatever target the
+// last XR pass left bound: with two passes, eye 1's swapchain image (A1m: a full-screen, head-locked freeze-frame of
+// CommonBackgroundScreen's 'BG' overlay canvas, whose RawImage still shows the mainRTT that notarget stopped
+// updating). The sink pass becomes that last target. Its culling and view pose sit far outside the world with a tiny
+// frustum, so it draws (almost) nothing itself. Unity XR SDK: up to kUnityXRMaxNumRenderPasses = 4 passes; an extra
+// pass for an "external view" is a documented use (IUnityXRDisplay.h).
+bool g_ui_sink = true;  // set in route_a_early_init
+// debug.zomg.xr.a.worldscale (default 1): game units per real metre. Multiplies the eye positions (head motion and
+// IPD alike) we give Unity, so the game world is seen as a model at 1/scale size. 1 = no change.
+float g_world_scale = 1.0f;  // set in route_a_early_init
+constexpr int kSinkSize = 256;
 
 void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void fail(const char *fmt, ...) {
@@ -134,9 +152,10 @@ void fail(const char *fmt, ...) {
 }
 
 // ---- Pose and projection: OpenXR (right-handed, -Z forward) to Unity (left-handed, +Z forward).
-UnityXRPose to_unity(const XrPosef &p) {
+// `scale`: game units per metre (debug.zomg.xr.a.worldscale), applied to the position only.
+UnityXRPose to_unity(const XrPosef &p, float scale = 1.0f) {
   UnityXRPose u{};
-  u.position = {p.position.x, p.position.y, -p.position.z};
+  u.position = {p.position.x * scale, p.position.y * scale, -p.position.z * scale};
   u.rotation = {-p.orientation.x, -p.orientation.y, p.orientation.z, p.orientation.w};
   return u;
 }
@@ -167,8 +186,16 @@ struct Gfx {
   GLuint fbo = 0;
   bool sample_this_frame = false;
   int samples_logged = 0;
+  // Per-eye staleness: FNV-1a of the 25 samples at the previous check, that check's frame, and the first frame
+  // the current samples were seen (0 = none yet).
+  uint64_t prev_hash[2] = {0, 0};
+  uint64_t prev_frame[2] = {0, 0}, same_since[2] = {0, 0};
+  // UI sink pass (debug.zomg.xr.a.uisink): our own GL texture, wrapped as a Unity XR texture.
+  GLuint sink_gl = 0;
+  UnityXRRenderTextureId sink_tex = 0;
+  bool sink_ok = false;
   int64_t last_log_ns = 0;
-  uint64_t passes_frames = 0;  // frames handed to Unity with 2 render passes
+  uint64_t passes_frames = 0;  // frames handed to Unity with the eye render passes (2, + the UI sink)
   double wait_ms_sum = 0;
   uint64_t wait_n = 0;
 };
@@ -209,9 +236,9 @@ void attach(GLuint tex) {
 
 void detach() { glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0); }
 
-void clear_magenta(int eye) {
+void clear_magenta_tex(GLuint tex) {
   GlSave save;
-  attach(gx.img[eye][gx.frame.idx[eye]]);
+  attach(tex);
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_RASTERIZER_DISCARD);
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -219,6 +246,7 @@ void clear_magenta(int eye) {
   glClear(GL_COLOR_BUFFER_BIT);
   detach();
 }
+void clear_magenta(int eye) { clear_magenta_tex(gx.img[eye][gx.frame.idx[eye]]); }
 
 // Pixel check: a kGrid x kGrid grid of single pixels at the cell centres of one eye's image (row 0 at the bottom,
 // GL convention). 25 1x1 reads on a sampled frame only; the first one waits for Unity's rendering to finish.
@@ -227,13 +255,12 @@ struct Grid {
   uint8_t px[kGrid * kGrid][4] = {};
   bool gl_error = false;
 };
-void read_grid(int eye, Grid *g) {
+void read_grid_tex(GLuint tex, int w, int h, Grid *g) {
   GlSave save;
   for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {
   }  // bounded: a lost/robust context can return errors forever
-  attach(gx.img[eye][gx.frame.idx[eye]]);
+  attach(tex);
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
-  const int w = gx.sc[eye].width, h = gx.sc[eye].height;
   for (int gy = 0; gy < kGrid; gy++) {
     for (int gxi = 0; gxi < kGrid; gxi++) {
       const int x = (2 * gxi + 1) * w / (2 * kGrid), y = (2 * gy + 1) * h / (2 * kGrid);
@@ -243,7 +270,65 @@ void read_grid(int eye, Grid *g) {
   g->gl_error = glGetError() != GL_NO_ERROR;
   detach();
 }
+void read_grid(int eye, Grid *g) {
+  read_grid_tex(gx.img[eye][gx.frame.idx[eye]], gx.sc[eye].width, gx.sc[eye].height, g);
+}
+// FNV-1a 64 over the 25 RGBA samples: tells "same pixels as the last check" apart from "redrawn".
+uint64_t grid_hash(const Grid &g) {
+  uint64_t h = 1469598103934665603ULL;
+  for (const auto &px : g.px) {
+    for (uint8_t b : px) {
+      h ^= b;
+      h *= 1099511628211ULL;
+    }
+  }
+  return h;
+}
 bool is_magenta(const uint8_t *p) { return p[0] > 240 && p[1] < 16 && p[2] > 240; }
+
+// The UI sink (debug.zomg.xr.a.uisink): a kSinkSize^2 RGBA8 GL texture of ours in Unity's context (current here),
+// wrapped like the eye images. Any failure only turns the sink off (2 passes, as before).
+void make_sink() {
+  GLint prev = 0;
+  glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+  for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {
+  }
+  glGenTextures(1, &gx.sink_gl);
+  glBindTexture(GL_TEXTURE_2D, gx.sink_gl);
+  glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kSinkSize, kSinkSize);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  const GLenum err = glGetError();
+  glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev));
+  if (gx.sink_gl == 0 || err != GL_NO_ERROR) {
+    LOGW("xr-a: UI sink: GL texture failed (GL error 0x%x); 2 render passes only, overlay UI stays in eye 1", err);
+    if (gx.sink_gl != 0) glDeleteTextures(1, &gx.sink_gl);
+    gx.sink_gl = 0;
+    return;
+  }
+  Zeroed<UnityXRRenderTextureDesc> zd;
+  UnityXRRenderTextureDesc &d = zd.v;
+  d.colorFormat = kUnityXRRenderTextureFormatRGBA32;
+  d.color.nativePtr = reinterpret_cast<void *>(static_cast<uintptr_t>(gx.sink_gl));
+  d.depthFormat = kUnityXRDepthTextureFormat24bitOrGreater;
+  d.width = kSinkSize;
+  d.height = kSinkSize;
+  d.textureArrayLength = 0;
+  d.flags = kUnityXRRenderTextureFlagsAutoResolve;
+  UnityXRRenderTextureId id = 0;
+  const UnitySubsystemErrorCode e = g_display->CreateTexture(g_handle.load(), &d, &id);
+  if (e != kUnitySubsystemErrorCodeSuccess) {
+    LOGW("xr-a: UI sink: CreateTexture returned %d; 2 render passes only, overlay UI stays in eye 1", e);
+    glDeleteTextures(1, &gx.sink_gl);
+    gx.sink_gl = 0;
+    return;
+  }
+  gx.sink_tex = id;
+  gx.sink_ok = true;
+  LOGI("xr-a: UI sink: on: render pass 2 -> Unity XR texture %u (GL %u, %dx%d), posed outside the world; Screen Space "
+       "Overlay UI should land there instead of eye 1 (debug.zomg.xr.a.uisink=0 turns it off)",
+       id, gx.sink_gl, kSinkSize, kSinkSize);
+}
 
 bool make_textures() {
   for (int eye = 0; eye < 2; eye++) {
@@ -285,6 +370,7 @@ bool make_textures() {
     }
   }
   gx.textures_made = true;
+  if (g_ui_sink) make_sink();
   LOGI("xr-a: step 4: wrapped the swapchain images as Unity XR textures: eye0 %u x %dx%d, eye1 %u x %dx%d, "
        "format 0x%" PRIx64 "%s; ids eye0[0]=%u eye1[0]=%u",
        gx.count[0], gx.sc[0].width, gx.sc[0].height, gx.count[1], gx.sc[1].width, gx.sc[1].height, gx.sc[0].format,
@@ -313,6 +399,16 @@ void destroy_unity_textures(void *) {
     }
     gx.count[eye] = 0;
   }
+  if (gx.sink_ok) {
+    gx.sink_ok = false;
+    if (g_display != nullptr && g_display->DestroyTexture(g_handle.load(), gx.sink_tex) == kUnitySubsystemErrorCodeSuccess) {
+      n++;
+    } else {
+      bad++;
+    }
+  }
+  if (gx.sink_gl != 0) glDeleteTextures(1, &gx.sink_gl);  // ours, in Unity's (= the session's) context
+  gx.sink_gl = 0;
   gx.textures_made = false;
   LOGI("xr-a: destroyed %d Unity XR texture(s) before the swapchains (%d failed)", n, bad);
 }
@@ -326,8 +422,10 @@ void fill_passes(UnityXRNextFrameDesc *next) {
     auto &p = rp.renderParams[0];
     // Documented as the eye pose in device-anchor (head) space, with head tracking applied through an input
     // subsystem. We have no input subsystem and the game camera is not tracked, so the spike folds the head
-    // pose in: the eye pose in OpenXR LOCAL space, relative to the game camera.
-    p.deviceAnchorToEyePose = to_unity(gx.frame.views[eye].pose);
+    // pose in: the eye pose in OpenXR LOCAL space, relative to the game camera (rotation and translation; Unity
+    // computes the view from camera transform x this pose). The translation is in metres, the game's units are
+    // not (A1m: walking moved nothing visibly), hence debug.zomg.xr.a.worldscale.
+    p.deviceAnchorToEyePose = to_unity(gx.frame.views[eye].pose, g_world_scale);
     p.projection = to_unity(gx.frame.views[eye].fov);
     p.occlusionMeshId = 0;
     p.textureArraySlice = 0;
@@ -335,9 +433,33 @@ void fill_passes(UnityXRNextFrameDesc *next) {
     auto &cp = next->cullingPasses[eye];
     cp.deviceAnchorToCullingPose = p.deviceAnchorToEyePose;
     cp.projection = p.projection;
-    cp.separation = 0.064f;
+    cp.separation = 0.064f * g_world_scale;
   }
   next->renderPassesCount = 2;
+  if (!gx.sink_ok) return;
+  // UI sink: the last pass, so the engine's Screen Space Overlay UI (drawn after all XR passes into the last bound
+  // target) lands here. Posed 100 km below the camera with a ~1 degree frustum: it culls and draws (almost) nothing.
+  auto &rp = next->renderPasses[2];
+  rp.textureId = gx.sink_tex;
+  rp.cullingPassIndex = 2;
+  rp.renderParamsCount = 1;
+  auto &p = rp.renderParams[0];
+  p.deviceAnchorToEyePose = UnityXRPose{};
+  p.deviceAnchorToEyePose.position = {0.0f, -100000.0f, 0.0f};
+  p.deviceAnchorToEyePose.rotation = {0.0f, 0.0f, 0.0f, 1.0f};
+  p.projection.type = kUnityXRProjectionTypeHalfAngles;
+  p.projection.data.halfAngles.left = -0.01f;
+  p.projection.data.halfAngles.right = 0.01f;
+  p.projection.data.halfAngles.top = 0.01f;
+  p.projection.data.halfAngles.bottom = -0.01f;
+  p.occlusionMeshId = 0;
+  p.textureArraySlice = 0;
+  p.viewportRect = {0, 0, 1, 1};
+  auto &cp = next->cullingPasses[2];
+  cp.deviceAnchorToCullingPose = p.deviceAnchorToEyePose;
+  cp.projection = p.projection;
+  cp.separation = 0.0f;
+  next->renderPassesCount = 3;
 }
 
 // ---- Graphics-thread provider.
@@ -363,7 +485,7 @@ void log_gfx_status(int64_t now) {
   double secs = gx.last_log_ns ? static_cast<double>(now - gx.last_log_ns) / 1e9 : 0;
   gx.last_log_ns = now;
   if (secs == 0) return;
-  LOGI("xr-a: gfx %.1fs: populate=%" PRIu64 " submit=%" PRIu64 " frames with 2 passes=%" PRIu64
+  LOGI("xr-a: gfx %.1fs: populate=%" PRIu64 " submit=%" PRIu64 " frames with XR passes=%" PRIu64
        " layers=%" PRIu64 " (total) | xrWaitFrame mean %.2f ms | unity swaps=%" PRIu64 "%s",
        secs, g_populate.load(), g_submit.load(), gx.passes_frames, g_layers.load(),
        gx.wait_n ? gx.wait_ms_sum / static_cast<double>(gx.wait_n) : 0.0, g_unity_swaps.load(),
@@ -422,10 +544,13 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_populate(UnitySubsystemHandle, v
     return kUnitySubsystemErrorCodeSuccess;
   }
   const uint64_t f = gx.passes_frames + 1;
-  gx.sample_this_frame = f <= 3 || f % 600 == 0;
+  // Frames 1-3, then two consecutive frames every 600 (f % 600 == 0 and 1). With 3 images per swapchain a lone
+  // f % 600 == 0 sample always hits the same image index (A1m: image 2 every time); the pair covers two indices.
+  gx.sample_this_frame = gx.samples_logged < 64 && (f <= 3 || f % 600 == 0 || f % 600 == 1);  // no magenta pre-clear after the cap
   if (gx.sample_this_frame) {
     clear_magenta(0);
     clear_magenta(1);
+    if (gx.sink_ok) clear_magenta_tex(gx.sink_gl);
   }
   fill_passes(next);
   gx.passes_frames = f;
@@ -433,13 +558,14 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_populate(UnitySubsystemHandle, v
   if (!gx.first_passes_logged) {
     gx.first_passes_logged = true;
     const auto &v = gx.frame.views[0];
-    LOGI("xr-a: step 4: first frame handed to Unity: 2 render passes, tex ids %u/%u (images %u/%u), eye0 pose "
-         "(%.2f, %.2f, %.2f) fov L%.2f R%.2f U%.2f D%.2f rad, predicted period %.2f ms",
-         next->renderPasses[0].textureId, next->renderPasses[1].textureId, gx.frame.idx[0], gx.frame.idx[1],
+    LOGI("xr-a: step 4: first frame handed to Unity: %d render passes, tex ids %u/%u%s (images %u/%u), eye0 pose "
+         "(%.2f, %.2f, %.2f) fov L%.2f R%.2f U%.2f D%.2f rad, predicted period %.2f ms, world scale %.3f",
+         next->renderPassesCount, next->renderPasses[0].textureId, next->renderPasses[1].textureId,
+         next->renderPassesCount > 2 ? " + UI sink" : "", gx.frame.idx[0], gx.frame.idx[1],
          static_cast<double>(v.pose.position.x), static_cast<double>(v.pose.position.y),
          static_cast<double>(v.pose.position.z), static_cast<double>(v.fov.angleLeft),
          static_cast<double>(v.fov.angleRight), static_cast<double>(v.fov.angleUp), static_cast<double>(v.fov.angleDown),
-         static_cast<double>(gx.frame.predicted_period_ns) / 1e6);
+         static_cast<double>(gx.frame.predicted_period_ns) / 1e6, static_cast<double>(g_world_scale));
   }
   return kUnitySubsystemErrorCodeSuccess;
 }
@@ -454,7 +580,9 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_submit(UnitySubsystemHandle, voi
   const bool both = gx.frame.ready[0] && gx.frame.ready[1];
   if (both && gx.sample_this_frame && gx.samples_logged < 64) {
     gx.samples_logged++;
-    int drawn_eyes = 0;
+    const uint64_t frame = gx.passes_frames;
+    bool drawn[2] = {false, false}, fresh[2] = {false, false}, uniform[2] = {false, false};
+    uint64_t stale_since[2] = {0, 0};
     for (int eye = 0; eye < 2; eye++) {
       Grid g;
       read_grid(eye, &g);
@@ -469,23 +597,76 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_submit(UnitySubsystemHandle, voi
           second = i;
         }
       }
-      if (other > 0) drawn_eyes++;
+      drawn[eye] = other > 0;
+      uniform[eye] = true;  // one colour in all 25 cells (e.g. A1m eye0's black): staleness can't be judged
+      for (int i = 1; i < kN; i++) uniform[eye] = uniform[eye] && std::memcmp(g.px[i], g.px[0], 4) == 0;
+      // Staleness, per eye: the same 25 samples as at this eye's previous check (after our magenta pre-clear, so
+      // Unity redrew them) means content that does not follow the head, e.g. screen-locked overlay UI.
+      const uint64_t h = grid_hash(g);
+      const bool same = drawn[eye] && gx.prev_frame[eye] != 0 && h == gx.prev_hash[eye];
+      if (!same) gx.same_since[eye] = frame;
+      fresh[eye] = drawn[eye] && !same;
+      if (same) stale_since[eye] = gx.same_since[eye];
+      char tag[96] = "";
+      if (gx.prev_frame[eye] == 0 || !drawn[eye]) {
+        snprintf(tag, sizeof tag, "%s", drawn[eye] ? " [first drawn check]" : "");
+      } else if (same && uniform[eye]) {
+        snprintf(tag, sizeof tag, " [uniform colour, same as frame %" PRIu64 "]", gx.prev_frame[eye]);
+      } else if (same) {
+        snprintf(tag, sizeof tag, " [UNCHANGED since frame %" PRIu64 "]", gx.same_since[eye]);
+      } else {
+        snprintf(tag, sizeof tag, " [changed since frame %" PRIu64 "]", gx.prev_frame[eye]);
+      }
+      gx.prev_hash[eye] = h;
+      gx.prev_frame[eye] = frame;
       // Three samples: the centre, then the first two non-magenta cells (or, if none, the bottom-left and
       // top-right corners). Cell (cx,cy) with cy=0 at the bottom.
       const int s1 = first >= 0 && first != kCentre ? first : first >= 0 && second >= 0 ? second : 0;
       const int s2 = second >= 0 && second != kCentre && second != s1 ? second : kN - 1;
       auto c = [&](int i, int k) { return static_cast<unsigned>(g.px[i][k]); };
+      const auto &pp = gx.frame.views[eye].pose.position;
       LOGI("xr-a: %s eye%d grid %dx%d after Unity rendered (frame %" PRIu64 ", image %u): %d/%d not magenta | "
-           "centre rgba(%u,%u,%u,%u) cell(%d,%d) rgba(%u,%u,%u,%u) cell(%d,%d) rgba(%u,%u,%u,%u)%s",
-           other > 0 ? "step 4: PIXELS:" : "pixel check:", eye, kGrid, kGrid, gx.passes_frames, gx.frame.idx[eye], other,
+           "centre rgba(%u,%u,%u,%u) cell(%d,%d) rgba(%u,%u,%u,%u) cell(%d,%d) rgba(%u,%u,%u,%u) | hash %016" PRIx64
+           "%s | LOCAL eye pos (%.3f, %.3f, %.3f) m%s",
+           other > 0 ? "step 4: PIXELS:" : "pixel check:", eye, kGrid, kGrid, frame, gx.frame.idx[eye], other,
            kN, c(kCentre, 0), c(kCentre, 1), c(kCentre, 2), c(kCentre, 3), s1 % kGrid, s1 / kGrid, c(s1, 0), c(s1, 1),
-           c(s1, 2), c(s1, 3), s2 % kGrid, s2 / kGrid, c(s2, 0), c(s2, 1), c(s2, 2), c(s2, 3),
+           c(s1, 2), c(s1, 3), s2 % kGrid, s2 / kGrid, c(s2, 0), c(s2, 1), c(s2, 2), c(s2, 3), h, tag,
+           static_cast<double>(pp.x), static_cast<double>(pp.y), static_cast<double>(pp.z),
            g.gl_error ? " [GL error during readback]" : "");
     }
-    LOGI("xr-a: pixel check frame %" PRIu64 ": %s", gx.passes_frames,
-         drawn_eyes == 2   ? "Unity drew into both eyes' swapchain images"
-         : drawn_eyes == 1 ? "Unity drew into ONE eye only"
-                           : "all samples still our magenta: Unity did not draw into the swapchain images");
+    int sink_other = -1;
+    bool sink_varied = false;
+    if (gx.sink_ok) {
+      Grid g;
+      read_grid_tex(gx.sink_gl, kSinkSize, kSinkSize, &g);
+      sink_other = 0;
+      int distinct = 1;  // colours among the 25 samples (capped count, O(25^2))
+      for (int i = 0; i < kGrid * kGrid; i++) {
+        sink_other += is_magenta(g.px[i]) ? 0 : 1;
+        bool seen = false;
+        for (int j = 0; j < i && !seen; j++) seen = std::memcmp(g.px[i], g.px[j], 4) == 0;
+        if (i > 0 && !seen) distinct++;
+      }
+      sink_varied = distinct > 1;
+      // URP's own camera clear fills the sink with one colour; varied samples mean something was drawn on top (the
+      // overlay UI, as its frustum sees nothing of the world).
+      LOGI("xr-a: UI sink grid after Unity rendered (frame %" PRIu64 "): %d/25 not magenta, %d distinct colour(s) "
+           "(%s) | centre rgba(%u,%u,%u,%u) | hash %016" PRIx64 "%s",
+           frame, sink_other, distinct,
+           sink_other == 0 ? "not rendered" : sink_varied ? "content on top of the clear: overlay UI landed here" : "camera clear only",
+           g.px[12][0], g.px[12][1], g.px[12][2], g.px[12][3], grid_hash(g), g.gl_error ? " [GL error during readback]" : "");
+    }
+    auto verdict = [&](int eye) -> std::string {
+      char b[96];
+      if (!drawn[eye]) return "still magenta (not drawn)";
+      if (fresh[eye]) return "drawn, new content";
+      if (uniform[eye]) return "drawn, one uniform colour (staleness not judged)";
+      snprintf(b, sizeof b, "drawn, but the SAME samples since frame %" PRIu64 " (static or head-locked)", stale_since[eye]);
+      return b;
+    };
+    LOGI("xr-a: pixel check frame %" PRIu64 ": eye0 %s; eye1 %s%s", frame, verdict(0).c_str(), verdict(1).c_str(),
+         sink_other < 0 ? "" : sink_other == 0 ? "; UI sink not rendered" : sink_varied ? "; UI sink has content (overlay UI)"
+                                                                                       : "; UI sink: camera clear only");
   }
   gx.sample_this_frame = false;
   if (split_frame_end(&gx.frame, both)) {
@@ -1075,8 +1256,21 @@ void route_a_early_init() {
   if (!fm.empty() && fm != "auto" && g_format_mode == FormatMode::Auto) {
     LOGW("xr-a: unknown debug.zomg.xr.a.format='%s' (auto|unorm|srgb|srgb-noflag); using auto", fm.c_str());
   }
-  LOGI("xr-a: route A armed: plugin '%s', display '%s', skipPresentToMainScreen=%d; waiting for the main menu",
-       kPluginName, kDisplayId, g_skip_present ? 1 : 0);
+  g_ui_sink = prop("debug.zomg.xr.a.uisink") != "0";
+  const std::string ws = prop("debug.zomg.xr.a.worldscale");
+  if (!ws.empty()) {
+    char *end = nullptr;
+    const float v = strtof(ws.c_str(), &end);
+    if (end != ws.c_str() && *end == '\0' && std::isfinite(v) && v >= 0.01f && v <= 1000.0f) {
+      g_world_scale = v;
+    } else {
+      LOGW("xr-a: debug.zomg.xr.a.worldscale='%s' is not a number in [0.01, 1000]; using 1", ws.c_str());
+    }
+  }
+  LOGI("xr-a: route A armed: plugin '%s', display '%s', skipPresentToMainScreen=%d, UI sink pass %s "
+       "(debug.zomg.xr.a.uisink), world scale %.3f game units per metre (debug.zomg.xr.a.worldscale); waiting for the "
+       "main menu",
+       kPluginName, kDisplayId, g_skip_present ? 1 : 0, g_ui_sink ? "on" : "off", static_cast<double>(g_world_scale));
   route_a_trace_early_init();  // debug.zomg.xr.a.trace
   route_a_diag_early_init();   // debug.zomg.xr.a.diag
 }

@@ -25,6 +25,12 @@
 //    a one-shot set_targetTexture(null) clears the target already assigned; every 5 s a re-check nulls it again if
 //    it came back (at most 8 times). If route A fails, the hooks stop substituting and the target is restored from
 //    CommonBackgroundScreen.mainRTT. Every lookup miss logs and the experiment does nothing.
+//  - Position probe (A1m): each camera line also logs its transform position, lossyScale, fieldOfView, near and far;
+//    each captured AddPass line also logs the eye's world position from the pass's view matrix and its offset from the
+//    camera, in game units.
+//  - Canvas probe (A1m, missing UI): at step 3 OK and at the window end, up to 24 active Canvases (name, renderMode,
+//    worldCamera, sortingOrder, isRootCanvas, planeDistance) via Object.FindObjectsByType/FindObjectsOfType(Type),
+//    only when UnityEngine.Object and Canvas are already initialised.
 // Managed code runs only on Unity's main thread (MainMenu::Update, and URP's render loop, which calls the hooked
 // methods there). Every lookup is cached once; every miss logs once and that item is skipped.
 #include <dlfcn.h>
@@ -33,8 +39,10 @@
 
 #include <atomic>
 #include <cinttypes>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
 #include <string>
 
@@ -102,6 +110,24 @@ const MethodInfo *method_by_param(const char *ns, const char *cls, const char *n
   return nullptr;
 }
 
+// A static or instance method picked by its exact parameter type names. Quiet on a miss (callers try several).
+const MethodInfo *method_by_params(const char *ns, const char *cls, const char *name,
+                                   std::initializer_list<const char *> types) {
+  Il2CppClass *k = il::find_class(ns, cls);
+  if (k == nullptr) return nullptr;
+  void *iter = nullptr;
+  while (const MethodInfo *m = il::api::il2cpp_class_get_methods(k, &iter)) {
+    const char *n = il::api::il2cpp_method_get_name(m);
+    if (n == nullptr || std::strcmp(n, name) != 0 || il::api::il2cpp_method_get_param_count(m) != types.size()) continue;
+    if (il::api::il2cpp_method_is_generic != nullptr && il::api::il2cpp_method_is_generic(m)) continue;
+    uint32_t i = 0;
+    bool ok = true;
+    for (const char *t : types) ok = ok && il::type_name(il::api::il2cpp_method_get_param(m, i++)) == t;
+    if (ok) return m;
+  }
+  return nullptr;
+}
+
 std::optional<size_t> field_off(const char *ns, const char *cls, const char *field) {
   Il2CppClass *k = il::find_class(ns, cls);
   auto o = k ? il::field_offset(k, field) : std::nullopt;
@@ -132,6 +158,12 @@ std::string get_name(const MethodInfo *m, void *obj) {
 struct Rect {
   float x, y, w, h;
 };
+struct Vec3 {
+  float x, y, z;
+};
+struct Mat4 {
+  float m[16];  // UnityEngine.Matrix4x4 field order: m00 m10 m20 m30 m01 ... (column-major); m[col * 4 + row]
+};
 
 struct Api {
   bool done = false;
@@ -160,6 +192,16 @@ struct Api {
   const MethodInfo *set_target = nullptr, *active_enabled = nullptr, *screen_w = nullptr, *screen_h = nullptr,
                    *stereo_exists = nullptr, *raw_texture = nullptr, *graphic_canvas = nullptr,
                    *canvas_root = nullptr, *canvas_mode = nullptr, *canvas_world_cam = nullptr;
+  // Position probe (A1m: rotation tracked, translation not): camera transform and lens, and the view matrix URP got
+  // for each XR pass (XRPass.GetViewMatrix(int)), from which the eye's world position follows.
+  const MethodInfo *get_transform = nullptr, *tr_pos = nullptr, *tr_lossy = nullptr, *cam_fov = nullptr,
+                   *cam_near = nullptr, *cam_far = nullptr, *pass_view = nullptr;
+  // Canvas probe: Object.FindObjectsByType/FindObjectsOfType (whichever overload survived) on System.Type Canvas.
+  Il2CppClass *canvas_class = nullptr;
+  const MethodInfo *find_objects = nullptr;
+  int find_kind = 0;  // 1 (Type, FindObjectsInactive, FindObjectsSortMode), 2 (Type, FindObjectsSortMode),
+                      // 3 (Type, Boolean), 4 (Type)
+  const MethodInfo *canvas_sorting = nullptr, *canvas_is_root = nullptr, *canvas_plane = nullptr;
   Il2CppClass *cbs = nullptr;  // Assets.Scripts.Unity.UI_New.CommonBackgroundScreen
   FieldInfo *cbs_instance = nullptr;
   std::optional<size_t> cbs_camera, cbs_main_rtt, cbs_blur_rtt, cbs_main_raw;
@@ -231,6 +273,40 @@ void resolve_api() {
   api.canvas_mode = getter(kUE, "Canvas", "get_renderMode", 0, "UnityEngine.RenderMode");
   api.canvas_world_cam = getter(kUE, "Canvas", "get_worldCamera", 0, "UnityEngine.Camera");
   api.stereo_exists = getter(kGameUI, "Stereoscope", "get_Exists", 0, "System.Boolean");
+  api.get_transform = getter(kUE, "Component", "get_transform", 0, "UnityEngine.Transform");
+  api.tr_pos = getter(kUE, "Transform", "get_position", 0, "UnityEngine.Vector3");
+  api.tr_lossy = getter(kUE, "Transform", "get_lossyScale", 0, "UnityEngine.Vector3");
+  api.cam_fov = getter(kUE, "Camera", "get_fieldOfView", 0, "System.Single");
+  api.cam_near = getter(kUE, "Camera", "get_nearClipPlane", 0, "System.Single");
+  api.cam_far = getter(kUE, "Camera", "get_farClipPlane", 0, "System.Single");
+  api.pass_view = getter(kXR, "XRPass", "GetViewMatrix", 1, "UnityEngine.Matrix4x4");
+  api.canvas_class = il::find_class(kUE, "Canvas");
+  api.canvas_sorting = getter(kUE, "Canvas", "get_sortingOrder", 0, "System.Int32");
+  api.canvas_is_root = getter(kUE, "Canvas", "get_isRootCanvas", 0, "System.Boolean");
+  api.canvas_plane = getter(kUE, "Canvas", "get_planeDistance", 0, "System.Single");
+  {
+    struct Cand {
+      const char *name;
+      std::initializer_list<const char *> types;
+      int kind;
+    };
+    const Cand cands[] = {
+        {"FindObjectsByType", {"System.Type", "UnityEngine.FindObjectsInactive", "UnityEngine.FindObjectsSortMode"}, 1},
+        {"FindObjectsByType", {"System.Type", "UnityEngine.FindObjectsSortMode"}, 2},
+        {"FindObjectsOfType", {"System.Type", "System.Boolean"}, 3},
+        {"FindObjectsOfType", {"System.Type"}, 4},
+    };
+    for (const Cand &c : cands) {
+      if ((api.find_objects = method_by_params(kUE, "Object", c.name, c.types)) != nullptr) {
+        api.find_kind = c.kind;
+        break;
+      }
+    }
+    if (api.find_objects == nullptr) {
+      LOGW("xr-a: diag: no UnityEngine.Object.FindObjectsByType/FindObjectsOfType(System.Type, ...) overload; the "
+           "canvas probe is skipped");
+    }
+  }
   api.cbs = il::find_class(kGameUI, "CommonBackgroundScreen");
   if (api.cbs == nullptr) LOGW("xr-a: diag: %s.CommonBackgroundScreen not found; its items are skipped", kGameUI);
   api.cbs_instance = api.cbs ? il::find_field(api.cbs, "instance") : nullptr;
@@ -329,6 +405,30 @@ void log_xr_state(int probe) {
        g_hooks_ok.load() ? "" : " [XRLayout hooks not installed: counts stay 0]");
 }
 
+// Camera world position (false if unavailable).
+bool camera_position(Il2CppObject *cam, Vec3 *out) {
+  Il2CppObject *tr = cam ? get_obj(api.get_transform, cam) : nullptr;
+  return tr != nullptr && get_val(api.tr_pos, tr, out);
+}
+
+void log_camera_transform(int probe, uint64_t i, Il2CppObject *cam) {
+  Il2CppObject *tr = get_obj(api.get_transform, cam);
+  Vec3 pos{NAN, NAN, NAN}, scale{NAN, NAN, NAN};
+  float fov = NAN, zn = NAN, zf = NAN;
+  if (tr != nullptr) {
+    get_val(api.tr_pos, tr, &pos);
+    get_val(api.tr_lossy, tr, &scale);
+  }
+  get_val(api.cam_fov, cam, &fov);
+  get_val(api.cam_near, cam, &zn);
+  get_val(api.cam_far, cam, &zf);
+  LOGI("xr-a: diag: probe %d: cam[%" PRIu64 "]   transform position (%.3f, %.3f, %.3f) lossyScale (%.3f, %.3f, %.3f) | "
+       "fieldOfView %.1f near %.3f far %.1f (game units; head motion arrives in metres x debug.zomg.xr.a.worldscale)",
+       probe, i, static_cast<double>(pos.x), static_cast<double>(pos.y), static_cast<double>(pos.z),
+       static_cast<double>(scale.x), static_cast<double>(scale.y), static_cast<double>(scale.z), static_cast<double>(fov),
+       static_cast<double>(zn), static_cast<double>(zf));
+}
+
 void log_cameras(int probe) {
   Il2CppObject *arr = get_obj(api.all_cameras, nullptr);
   if (arr == nullptr) {
@@ -359,6 +459,7 @@ void log_cameras(int probe) {
          probe, i, get_name(api.obj_name, cam).c_str(), en ? 1 : 0, type, cam_type_name(type), describe_target(rt).c_str(),
          eye, eye_name(eye), stereo ? 1 : 0, static_cast<double>(depth), ortho ? 1 : 0, static_cast<uint32_t>(mask),
          static_cast<double>(r.x), static_cast<double>(r.y), static_cast<double>(r.w), static_cast<double>(r.h));
+    log_camera_transform(probe, i, cam);
     Il2CppObject *ucd = nullptr;
     if (api.get_component != nullptr) {
       if (Il2CppString *s = il::new_string("UniversalAdditionalCameraData")) {
@@ -440,6 +541,32 @@ ZOMG_HOOK(DiagXRLayoutAddCamera, void, (Il2CppObject * self, Il2CppObject *camer
   }
 }
 
+// The eye's world position and forward from the view matrix URP got for this pass (Unity's display code built it
+// from the camera transform and our deviceAnchorToEyePose; URP adds views before AddPass in CreateDefaultLayout).
+// view = [R | t] with orthonormal R (z row negated: GL view space), so eye = -R^T t and forward = -(row 2 of R).
+void log_pass_view(Il2CppObject *camera, Il2CppObject *pass, int32_t multi) {
+  if (api.pass_view == nullptr) return;
+  int32_t idx = 0;
+  void *args[1] = {&idx};
+  Mat4 v{};
+  if (!get_val(api.pass_view, pass, &v, args)) return;
+  auto R = [&](int r, int c) { return static_cast<double>(v.m[c * 4 + r]); };
+  const double t[3] = {static_cast<double>(v.m[12]), static_cast<double>(v.m[13]), static_cast<double>(v.m[14])};
+  double eye[3], fwd[3];
+  for (int c = 0; c < 3; c++) {
+    eye[c] = -(R(0, c) * t[0] + R(1, c) * t[1] + R(2, c) * t[2]);
+    fwd[c] = -R(2, c);
+  }
+  Vec3 cp{NAN, NAN, NAN};
+  const bool have_cam = camera_position(camera, &cp);
+  const double d[3] = {eye[0] - cp.x, eye[1] - cp.y, eye[2] - cp.z};
+  LOGI("xr-a: diag: URP pass %d view: eye world (%.3f, %.3f, %.3f) forward (%.2f, %.2f, %.2f) | camera transform "
+       "(%.3f, %.3f, %.3f) | eye - camera (%.3f, %.3f, %.3f), |d| %.3f game units%s",
+       multi, eye[0], eye[1], eye[2], fwd[0], fwd[1], fwd[2], static_cast<double>(cp.x), static_cast<double>(cp.y),
+       static_cast<double>(cp.z), d[0], d[1], d[2], std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]),
+       have_cam ? "" : " (camera transform unavailable)");
+}
+
 ZOMG_HOOK(DiagXRLayoutAddPass, void, (Il2CppObject * self, Il2CppObject *camera, Il2CppObject *pass, const MethodInfo *mi)) {
   if (!g_window.load(std::memory_order_relaxed)) {
     orig(self, camera, pass, mi);
@@ -478,6 +605,7 @@ ZOMG_HOOK(DiagXRLayoutAddPass, void, (Il2CppObject * self, Il2CppObject *camera,
          camera ? get_name(api.obj_name, camera).c_str() : "null", static_cast<void *>(pass),
          is_empty ? " = XRSystem.emptyPass: no XR for this camera" : "", en ? 1 : 0, views, multi, cull, w, h, rt_type,
          rt_inst, reinterpret_cast<void *>(rt_buf), d_w, d_h, d_fmt, d_msaa);
+    if (en && !is_empty && views > 0) log_pass_view(camera, pass, multi);
   }
   orig(self, camera, pass, mi);
 }
@@ -797,6 +925,88 @@ void log_scene(const char *when) {
        render_mode_name(root_mode), wcam ? get_name(api.obj_name, wcam).c_str() : "null");
 }
 
+// ---- Canvas probe (issue 4: missing UI): up to kMaxCanvases active Canvases, at step 3 OK and at the window end.
+// System.Type for Canvas via il2cpp_class_get_type + il2cpp_type_get_object (dlsym; no class init). Only invoked
+// with UnityEngine.Object and Canvas already initialised, so no static constructor runs because of us.
+constexpr int kMaxCanvases = 24;
+using ClassGetTypeFn = const Il2CppType *(*)(Il2CppClass *);
+using TypeGetObjectFn = Il2CppObject *(*)(const Il2CppType *);
+
+void log_canvases(const char *when) {
+  static ClassGetTypeFn class_get_type = nullptr;
+  static TypeGetObjectFn type_get_object = nullptr;
+  static bool resolved = false;
+  if (!resolved) {
+    resolved = true;
+    if (void *h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD)) {
+      class_get_type = reinterpret_cast<ClassGetTypeFn>(dlsym(h, "il2cpp_class_get_type"));
+      type_get_object = reinterpret_cast<TypeGetObjectFn>(dlsym(h, "il2cpp_type_get_object"));
+      dlclose(h);
+    }
+  }
+  if (api.find_objects == nullptr || api.canvas_class == nullptr || class_get_type == nullptr || type_get_object == nullptr) {
+    LOGW("xr-a: diag: canvases (%s): skipped (FindObjects %p, Canvas class %p, il2cpp_class_get_type %p, "
+         "il2cpp_type_get_object %p)",
+         when, static_cast<const void *>(api.find_objects), static_cast<void *>(api.canvas_class),
+         reinterpret_cast<void *>(class_get_type), reinterpret_cast<void *>(type_get_object));
+    return;
+  }
+  if (!class_inited(api.canvas_class) || !static_owner_inited(api.find_objects)) {
+    LOGI("xr-a: diag: canvases (%s): skipped: UnityEngine.Canvas or UnityEngine.Object not initialised yet (never "
+         "forcing a static constructor)",
+         when);
+    return;
+  }
+  const Il2CppType *t = class_get_type(api.canvas_class);
+  Il2CppObject *type_obj = t ? type_get_object(t) : nullptr;
+  if (type_obj == nullptr) {
+    LOGW("xr-a: diag: canvases (%s): no System.Type object for Canvas", when);
+    return;
+  }
+  int32_t exclude_inactive = 0, sort_none = 0;
+  bool include_inactive = false;
+  void *args3[3] = {type_obj, &exclude_inactive, &sort_none};
+  void *args2s[2] = {type_obj, &sort_none};
+  void *args2b[2] = {type_obj, &include_inactive};
+  void *args1[1] = {type_obj};
+  void **args = api.find_kind == 1 ? args3 : api.find_kind == 2 ? args2s : api.find_kind == 3 ? args2b : args1;
+  Il2CppObject *arr = get_obj(api.find_objects, nullptr, args);
+  if (arr == nullptr) {
+    LOGW("xr-a: diag: canvases (%s): %s returned null or threw", when, il::api::il2cpp_method_get_name(api.find_objects));
+    return;
+  }
+  const uint64_t n = il::read_field<uint64_t>(arr, kArrayMaxLength);
+  int overlay = 0, cam_space = 0, world = 0;
+  for (uint64_t i = 0; i < n && i < 512; i++) {
+    auto *cv = il::read_field<Il2CppObject *>(arr, kArrayData + 8 * i);
+    int32_t mode = -1;
+    if (cv != nullptr && get_val(api.canvas_mode, cv, &mode)) {
+      overlay += mode == 0;
+      cam_space += mode == 1;
+      world += mode == 2;
+    }
+  }
+  LOGI("xr-a: diag: canvases (%s): %" PRIu64 " active Canvas object(s) via Object.%s: %d ScreenSpaceOverlay, %d "
+       "ScreenSpaceCamera, %d WorldSpace%s",
+       when, n, il::api::il2cpp_method_get_name(api.find_objects), overlay, cam_space, world,
+       n > kMaxCanvases ? " (listing the first 24)" : "");
+  for (uint64_t i = 0; i < n && i < kMaxCanvases; i++) {
+    auto *cv = il::read_field<Il2CppObject *>(arr, kArrayData + 8 * i);
+    if (cv == nullptr) continue;
+    int32_t mode = -1, order = 0;
+    float plane = NAN;
+    get_val(api.canvas_mode, cv, &mode);
+    get_val(api.canvas_sorting, cv, &order);
+    get_val(api.canvas_plane, cv, &plane);
+    Il2CppObject *wcam = get_obj(api.canvas_world_cam, cv);
+    LOGI("xr-a: diag: canvases (%s): [%" PRIu64 "] '%s' renderMode=%d(%s) worldCamera='%s' sortingOrder=%d "
+         "isRootCanvas=%d activeAndEnabled=%d planeDistance=%.2f",
+         when, i, get_name(api.obj_name, cv).c_str(), mode, render_mode_name(mode),
+         wcam ? get_name(api.obj_name, wcam).c_str() : "null", order, get_bool(api.canvas_is_root, cv),
+         get_bool(api.active_enabled, cv), static_cast<double>(plane));
+  }
+}
+
 // ---- notarget driver (game thread, MainMenu::Update while route A runs).
 struct NoTarget {
   bool done = false, applied = false;
@@ -1041,12 +1251,14 @@ void diag_tick(int64_t now, bool step3_ok) {
     g_window = true;
     LOGI("xr-a: diag: step 3 OK: camera probe every 5 s for 30 s; XRLayout capture window open");
     log_scene("step 3 OK");  // before notarget's one-shot (route_a_diag_tick runs diag first)
+    log_canvases("step 3 OK");
   }
   if (now < pr.next_ns) return;
   if (pr.count >= kProbes) {
     g_window = false;
     pr.closed = true;
     log_scene("window end");
+    log_canvases("window end");
     LOGI("xr-a: diag: window closed after %d probes; final counts: AddCamera=%" PRIu64 " (enableXR=%" PRIu64
          ", XR-supported=%" PRIu64 ") AddPass=%" PRIu64 " (emptyPass=%" PRIu64 ", enabled=%" PRIu64
          ") | targetTexture setter calls managed=%" PRIu64 " direct=%" PRIu64 ", notarget substitutions=%" PRIu64,
