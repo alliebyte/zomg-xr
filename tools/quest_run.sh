@@ -283,7 +283,7 @@ if [ "${#AT_SORTED[@]}" -gt 0 ]; then
       A shell "log -t quest_run 'at $at_s: $at_a'" >/dev/null 2>&1
       case "$at_a" in
         pause) A shell "am start -a android.settings.SETTINGS" >/dev/null 2>&1 ;;
-        front) A shell "am start -n $PKG/$ACTIVITY" >/dev/null 2>&1 ;;
+        front) A shell "am start -n $PKG/$ACTIVITY $EXTRAS" >/dev/null 2>&1 ;;
         sleep) A shell "input keyevent KEYCODE_SLEEP" >/dev/null 2>&1 ;;
         wake)  A shell "input keyevent KEYCODE_WAKEUP" >/dev/null 2>&1
                A shell am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null 2>&1 ;;
