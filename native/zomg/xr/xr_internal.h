@@ -37,6 +37,10 @@ extern std::atomic<uint64_t> g_other_swaps;  // from any other thread (HWUI Rend
 // Never leaves a pending Java exception. Returns false if there is no JavaVM.
 bool capture_jni_early();
 JavaVM *java_vm();
+// Global ref to UnityPlayer captured by capture_jni_early(), or nullptr.
+jclass unity_player_class();
+// Makes Unity start on GLES3 (xr_forcegles.cpp). Call inside the proxy's JNI_OnLoad, after capture_jni_early().
+void force_gles_early();
 // New global ref to UnityPlayer.currentActivity, or nullptr (not set yet, or lookup failed).
 // `env` must belong to the calling, attached thread. Never leaves a pending exception.
 jobject activity_global_ref(JNIEnv *env);
@@ -80,7 +84,9 @@ jobject activity_global_ref(JNIEnv *env);
   X(xrCreatePassthroughFB)                     \
   X(xrDestroyPassthroughFB)                    \
   X(xrCreatePassthroughLayerFB)                \
-  X(xrDestroyPassthroughLayerFB)
+  X(xrDestroyPassthroughLayerFB)               \
+  X(xrRequestDisplayRefreshRateFB)             \
+  X(xrPerfSettingsSetPerformanceLevelEXT)
 
 struct Fns {
   PFN_xrGetInstanceProcAddr xrGetInstanceProcAddr = nullptr;
@@ -174,6 +180,7 @@ struct SplitFrame {
   XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};  // LOCAL space
   XrTime display_time = 0;
   int64_t wait_ns = 0, predicted_period_ns = 0;
+  int64_t wait_return_ns = 0;  // CLOCK_MONOTONIC when xrWaitFrame returned (0: it did not run)
 };
 // Pumps events and, while the session runs, waits for and begins a frame; when it should render and tracking
 // is valid, locates both views and acquires+waits both swapchain images. Any failure disables XR (logged).
@@ -203,6 +210,25 @@ bool split_context_current();
 // How many times the session has left the running state (xrEndSession after STOPPING) since the instance was made.
 // Route A re-wraps its Unity XR textures when this changes. Unity's graphics thread only.
 uint32_t split_session_ends();
+
+// Frame pacing (M2.3, A1r's half rate after wake). Call before start_instance_thread(); read when each session is made.
+// `level`: an XrPerfSettingsLevelEXT for both the CPU and GPU domains (XR_EXT_performance_settings, enabled on the
+// instance if the runtime offers it), or -1 to request nothing. `refresh_hz`: a display refresh rate to request with
+// xrRequestDisplayRefreshRateFB (XR_FB_display_refresh_rate) if the runtime lists it, or 0 to leave it alone. Both are
+// requested again on every new session (pause/resume makes one), and their results logged ("xr: perf: ...").
+void set_pacing_request(int level, float refresh_hz);
+const char *perf_level_name(int level);  // "power_savings", "sustained_low", "sustained_high", "boost", "off"
+struct PacingInfo {
+  int level = -1;                // requested level (-1 none)
+  XrResult cpu_result = XR_SUCCESS, gpu_result = XR_SUCCESS;  // of the last requests (XR_SUCCESS if none made)
+  bool perf_ext = false;         // XR_EXT_performance_settings enabled
+  float refresh_hz = 0;          // current display refresh (xrGetDisplayRefreshRateFB), 0 if unknown
+  uint32_t perf_events = 0;      // XrEventDataPerfSettingsEXT received since the instance was made
+  int cpu_notif = -1, gpu_notif = -1;  // last notification level per domain (0 normal, 25 warning, 75 impaired; -1 none)
+  uint32_t sessions = 0;         // sessions created so far
+};
+// Unity's graphics thread (route A), with a session: queries the refresh rate live. Without one, fields stay default.
+PacingInfo split_pacing_info();
 
 // ---- Pbuffer stand-in for Unity's EGL window surface (xr_egl.cpp)
 // From early_init (probe and session modes). Reads debug.zomg.xr.pbuffer (auto|on|off, default auto) and
@@ -268,6 +294,18 @@ int route_a_color_space();
 // drives that experiment: arm and one-shot null at step 3 OK, re-check every 5 s, restore once step3_ok turns
 // false (route A failed).
 void route_a_diag_tick(int64_t now_ns, bool step3_ok);
+// Game thread: the game's main camera (CommonBackgroundScreen._camera, else notarget's camera, else the only enabled
+// Game camera) with its world position, forward vector and clip planes, in game units. Independent of the diag gate.
+// False if no camera or no position could be read (fields left zero).
+struct MainCameraLens {
+  float pos[3] = {0, 0, 0}, fwd[3] = {0, 0, 1};
+  bool have_fwd = false, have_planes = false;
+  float near_plane = 0, far_plane = 0;
+  const char *source = "none";
+};
+bool route_a_main_camera_lens(MainCameraLens *out);
+// Game thread: Application.targetFrameRate and QualitySettings.vSyncCount (-999 where unreadable). False if neither.
+bool route_a_frame_settings(int32_t *target_fps, int32_t *vsync_count);
 #endif
 
 }  // namespace zomg::xr

@@ -17,13 +17,14 @@ Target: BTD6 **v57.4** until the project is stable and feature-complete (M7). Ea
 - [x] 1.5 A test hook that auto-starts a round, so device tests need the user less; then check `get_Health`/`GetCash`/`GetCurrentRound` hook values against the HUD. Dev driver `debug.zomg.autoround=1`; runs headset-off with keep-awake and Guardian pause; values match the HUD
 - [x] 1.6 Local-only name index of the game's IL2CPP metadata (classes, methods, fields, properties, signatures) written under `input/`, so scouting is a lookup. Output never leaves the machine. Offsets are runtime-only; RVAs and images are not indexed yet
 
-## M2: XR bring-up
+## M2: XR bring-up ✅
 **Done when:** BTD6 launches as an immersive app and shows the live game camera in stereo, tracking the user's head.
 - [x] 2.1 Patcher: immersive manifest changes and Meta's OpenXR loader; the app launches in VR mode. Opt-in `--immersive`; Khronos loader 1.1.53; device logs `ImmersiveAppVr`; shows loading dots until 2.3
 - [x] 2.2 ⚑ Choose the route: drive Unity's built-in XR display subsystem, or render eyes from our own OpenXR session. **Route A** (user, 2026-11-27): our display provider; game in both eyes with passthrough, survives pause/resume
-- [ ] 2.3 OpenXR instance and session on the game's graphics context (GLES3 or Vulkan)
-- [ ] 2.4 Swapchains show a test pattern in both eyes
-- [ ] 2.5 Game camera rendered per eye at the head pose; stable frame pacing
+- [x] 2.3 OpenXR instance and session on the game's graphics context (GLES3 or Vulkan) (GLES3; Vulkan is 3.5)
+- [x] 2.4 Swapchains show a test pattern in both eyes
+- [x] 2.5 Game camera rendered per eye at the head pose; stable frame pacing. Auto world scale, world-locked when leaning (A3e); 72/72 steady; ~16 s runtime half rate after wake accepted
+- [x] 2.6 Persistent GLES without adb extras, so launcher launches enter VR: native hook adds `-force-gles` to Unity's launch arguments (boot.config key is ignored, A3a). Interim; Vulkan provider 3.5 is the target (user, 2026-11-27)
 
 ## M3: Mixed-reality diorama
 **Done when:** the map sits on a real table in passthrough, at a comfortable scale, rendered from the user's view.
@@ -31,6 +32,7 @@ Target: BTD6 **v57.4** until the project is stable and feature-complete (M7). Ea
 - [ ] 3.2 Diorama transform: game world scaled to about 1 m and placed in room space
 - [ ] 3.3 Placement UX: pick a table surface, move, rotate and scale; persisted with spatial anchors
 - [ ] 3.4 Performance: holds 72 Hz in late rounds; resolution and foveation tuning
+- [ ] 3.5 Vulkan display provider (`XR_KHR_vulkan_enable2`, Unity Vulkan init interception); retires the forced GLES of 2.6
 
 ## M4: Input
 **Done when:** a full round can be played with hands or controllers alone.

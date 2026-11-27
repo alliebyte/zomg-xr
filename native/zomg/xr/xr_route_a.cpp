@@ -28,7 +28,11 @@
 //    eye whose 25 samples match its previous check (redrawn identically: not head-tracked).
 //  - UI sink (debug.zomg.xr.a.uisink, default on): a third, last render pass into a small texture of ours, so the
 //    engine's Screen Space Overlay UI pass, which draws into whatever the last XR pass left bound, misses eye 1 (A1m).
-//  - World scale (debug.zomg.xr.a.worldscale, default 1): game units per metre for the head pose we hand Unity.
+//  - World scale (debug.zomg.xr.a.worldscale, default auto: camera distance / 1 m, M2.3): game units per metre for the
+//    head pose we hand Unity.
+//  - Frame pacing (M2.3): CPU/GPU levels via XR_EXT_performance_settings on every new session (debug.zomg.xr.a.perf,
+//    default sustained_high), an optional refresh request (debug.zomg.xr.a.refresh), and "xr-a: pacing" lines once a
+//    second for 20 s after each graphics-thread Start (graphics and game thread).
 //  - Passthrough (debug.zomg.xr.a.passthrough, default 1; needs an APK patched with --passthrough, else the runtime
 //    doesn't offer XR_FB_passthrough and frames stay opaque): xr_session.cpp submits a passthrough layer under the
 //    projection layer, which then blends by its alpha. Unity's eye images come out opaque where nothing is drawn (A1m
@@ -39,7 +43,7 @@
 //    the key and trusts Unity's alpha (to test whether the game's clear can be made alpha 0 instead).
 //  - Pause/resume (A1n): Unity stops the display subsystem on an activity pause (graphics-thread Stop, lifecycle Stop)
 //    and starts it again on resume, keeping its EGL context. gfx_stop tears down everything GL-side (the Unity XR
-//    textures via DestroyTexture, the UI sink, the passthrough key; FBOs are never kept) and, by default
+//    textures via DestroyTexture, the UI sink, the passthrough key, the cached FBOs) and, by default
 //    (debug.zomg.xr.a.restart=session), the OpenXR session and swapchains (the instance stays). The first
 //    PopulateNextFrameDesc after Start makes a new session and wraps its images again. A context that changed across
 //    the pause ends route A (flat game). An OpenXR session that ends and restarts without a Stop (STOPPING, then READY)
@@ -126,6 +130,7 @@ IUnityGraphics *g_graphics = nullptr;
 std::atomic<UnitySubsystemHandle> g_handle{nullptr};
 std::atomic<bool> g_plugin_loaded{false}, g_registered{false}, g_lc_init{false}, g_lc_start{false};
 std::atomic<bool> g_gfx_started{false};
+std::atomic<int> g_gfx_start_count{0};  // graphics-thread Start calls; the game thread opens a pacing window on each
 std::atomic<uint64_t> g_populate{0}, g_submit{0}, g_layers{0}, g_frames_out{0};
 std::atomic<bool> g_failed{false};  // gfx thread asks the game thread to stop the subsystem
 std::atomic<bool> g_created{false};  // SubsystemDescriptorBindings::Create returned a subsystem
@@ -146,9 +151,17 @@ std::atomic<bool> g_srgb_flag_off{false};      // set before Create; read in mak
 // frustum, so it draws (almost) nothing itself. Unity XR SDK: up to kUnityXRMaxNumRenderPasses = 4 passes; an extra
 // pass for an "external view" is a documented use (IUnityXRDisplay.h).
 bool g_ui_sink = true;  // set in route_a_early_init
-// debug.zomg.xr.a.worldscale (default 1): game units per real metre. Multiplies the eye positions (head motion and
-// IPD alike) we give Unity, so the game world is seen as a model at 1/scale size. 1 = no change.
-float g_world_scale = 1.0f;  // set in route_a_early_init
+// debug.zomg.xr.a.worldscale (default auto): game units per real metre. Multiplies the eye positions (head motion and
+// IPD alike) we give Unity, so the game world is seen as a model at 1/scale size. A number in [0.01, 10000] is used as
+// is (1 = the M2.2 behaviour: metres applied 1:1, content ~900 m away and head-locked in feel). auto (M2.3): once, on
+// the game thread, scale = (main camera to world origin distance in game units) / kAutoViewM, so the board appears
+// about 1 m away and walking or leaning gives real parallax and stereo (A1n: camera at (0,-510,-726) -> ~887). Until
+// then, and if the camera can't be read, kAutoScaleFallback (the v57.4 main-menu value) is used. Written on the game
+// thread, read on the graphics thread: atomic.
+constexpr float kAutoViewM = 1.0f;
+constexpr float kAutoScaleFallback = 887.0f;  // |(0, -510, -726)|, A1n main-menu camera
+std::atomic<float> g_world_scale{kAutoScaleFallback};  // set in route_a_early_init, then by resolve_auto_world_scale
+bool g_world_scale_auto = true;                        // set in route_a_early_init
 constexpr int kSinkSize = 256;
 // debug.zomg.xr.a.passthrough (default 1) and its alpha source; all set in route_a_early_init.
 bool g_passthrough = true;
@@ -181,7 +194,7 @@ void fail(const char *fmt, ...) {
 
 // ---- Pose and projection: OpenXR (right-handed, -Z forward) to Unity (left-handed, +Z forward).
 // `scale`: game units per metre (debug.zomg.xr.a.worldscale), applied to the position only.
-UnityXRPose to_unity(const XrPosef &p, float scale = 1.0f) {
+UnityXRPose to_unity(const XrPosef &p, float scale) {
   UnityXRPose u{};
   u.position = {p.position.x * scale, p.position.y * scale, -p.position.z * scale};
   u.rotation = {-p.orientation.x, -p.orientation.y, p.orientation.z, p.orientation.w};
@@ -227,7 +240,7 @@ struct Gfx {
   bool key_tried = false, key_ok = false, key_logged = false;
   uint64_t keyed_frames = 0;
   // Pause/resume (A1n). The EGL context our own GL objects (sink texture, key program and VAO) were made in: they are
-  // deleted only while it is current, and forgotten otherwise. FBOs are never kept (ScopedFbo).
+  // deleted only while it is current, and forgotten otherwise. The FBO cache (fbo_for) follows the same rule.
   EGLContext gl_ctx = EGL_NO_CONTEXT;
   int starts = 0;           // graphics-thread Start calls (2+ = restarts after a Stop)
   int stops = 0;            // graphics-thread Stop calls
@@ -238,8 +251,17 @@ struct Gfx {
   uint64_t passes_frames = 0;  // frames handed to Unity with the eye render passes (2, + the UI sink)
   double wait_ms_sum = 0;
   uint64_t wait_n = 0;
+  // Pacing window (M2.3): one line a second for kPaceSecs after each graphics-thread Start (see log_pacing).
+  int64_t pace_start_ns = 0, pace_next_ns = 0;
+  int pace_secs = 0;  // lines logged in this window
+  int64_t last_wait_return_ns = 0;
+  uint64_t pace_frames = 0, pace_late = 0;  // frames; intervals > 1.5 x the predicted period
+  double pace_iv_sum_ms = 0, pace_iv_max_ms = 0, pace_wait_sum_ms = 0;
+  uint64_t pace_iv_n = 0;
+  double pace_pp_min_ms = 0, pace_pp_max_ms = 0;
 };
 Gfx gx;
+constexpr int kPaceSecs = 20;
 
 // Minimal GL state save/restore around our own clear/readback (Unity also re-applies its state, because we
 // set invalidateRenderStateAfterEachCallback).
@@ -268,25 +290,87 @@ struct GlSave {
   }
 };
 
-// One FBO of ours per use, made, bound with `tex` as its only attachment, and deleted again in scope (inside a
-// GlSave, which restores Unity's bindings afterwards). No FBO name of ours outlives the call, so none can go stale
-// across a pause/resume or alias a name Unity's FBO cache tracks (A1n: the old long-lived FBO was deleted in
-// graphics-thread Stop and remade after Start; the crash came at about the time of the next sampled frame that reused
-// it, which is suggestive, not proven).
-struct ScopedFbo {
+// FBO cache (M2.3): one FBO of ours per texture we touch (each wrapped swapchain image, and the UI sink), made lazily
+// on first use with that texture as its only attachment, then reused every frame (A1r: the old per-use
+// glGen/glDeleteFramebuffers ran twice per frame for the passthrough key). All of them are deleted together in
+// free_fbos(), which runs wherever the textures they point at go away: destroy_unity_textures (graphics-thread Stop,
+// before_teardown right before the swapchains are destroyed, and the re-wrap after a session end). So no FBO of ours
+// survives a pause/resume or outlives its texture (an FBO still attached to a deleted texture would keep it alive).
+// They are made in Unity's context and deleted only while it is current (note_gl_ctx / gl_ctx_current), else forgotten.
+constexpr int kMaxFbos = 2 * kMaxImages + 1;
+struct FboSlot {
+  GLuint tex = 0, fbo = 0;
+};
+FboSlot g_fbos[kMaxFbos];  // graphics thread only
+int g_fbo_count = 0;
+uint64_t g_fbo_made = 0, g_fbo_freed = 0;  // totals, for the Stop log line
+bool g_fbo_full_logged = false;
+
+void note_gl_ctx();
+bool gl_ctx_current();
+
+// The cached FBO for `tex`, made on first use; 0 if it could not be made (the caller then skips its GL work).
+GLuint fbo_for(GLuint tex) {
+  for (int i = 0; i < g_fbo_count; i++)
+    if (g_fbos[i].tex == tex) return g_fbos[i].fbo;
+  if (g_fbo_count >= kMaxFbos) {
+    if (!g_fbo_full_logged) LOGW("xr-a: FBO cache full (%d); texture %u is skipped", kMaxFbos, tex);
+    g_fbo_full_logged = true;
+    return 0;
+  }
   GLuint fbo = 0;
-  explicit ScopedFbo(GLuint tex) {
-    glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+  glGenFramebuffers(1, &fbo);
+  if (fbo == 0) return 0;
+  note_gl_ctx();
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+  const GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);  // the caller's GlSave rebinds Unity's FBOs
+  if (st != GL_FRAMEBUFFER_COMPLETE) {
+    LOGW("xr-a: FBO for texture %u is incomplete (0x%x); not cached, that texture is skipped", tex, st);
+    glDeleteFramebuffers(1, &fbo);
+    return 0;
   }
-  ~ScopedFbo() {
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);  // GlSave's destructor (outer scope) then rebinds Unity's FBOs
-    if (fbo != 0) glDeleteFramebuffers(1, &fbo);
+  g_fbos[g_fbo_count++] = {tex, fbo};
+  g_fbo_made++;
+  if (g_fbo_count == 1) {  // once per wrap
+    LOGI("xr-a: FBO cache: first FBO made (%u for texture %u); one per texture, reused until the textures go", fbo, tex);
   }
-  ScopedFbo(const ScopedFbo &) = delete;
-  ScopedFbo &operator=(const ScopedFbo &) = delete;
+  return fbo;
+}
+
+// Deletes every cached FBO (only in the context they were made in; otherwise forgets them). Idempotent.
+void free_fbos() {
+  if (g_fbo_count == 0) return;
+  const bool ours = gl_ctx_current();
+  if (!ours) {
+    LOGW("xr-a: FBO cache: EGL context changed (%p -> %p); forgetting %d FBO name(s)", gx.gl_ctx,
+         eglGetCurrentContext(), g_fbo_count);
+  }
+  for (int i = 0; i < g_fbo_count; i++) {
+    if (ours && g_fbos[i].fbo != 0) glDeleteFramebuffers(1, &g_fbos[i].fbo);
+    g_fbos[i] = FboSlot{};
+  }
+  g_fbo_freed += static_cast<uint64_t>(g_fbo_count);
+  LOGI("xr-a: FBO cache: %s %d FBO(s) (made %" PRIu64 ", freed %" PRIu64 " in total)", ours ? "deleted" : "forgot",
+       g_fbo_count, g_fbo_made, g_fbo_freed);
+  g_fbo_count = 0;
+}
+
+// Binds the cached FBO for `tex` as GL_FRAMEBUFFER for one use (inside a GlSave, which restores Unity's bindings
+// afterwards). ok() is false if there is no usable FBO: the caller then does nothing.
+struct BoundFbo {
+  GLuint fbo = 0;
+  explicit BoundFbo(GLuint tex) {
+    fbo = fbo_for(tex);
+    if (fbo != 0) glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  }
+  ~BoundFbo() {
+    if (fbo != 0) glBindFramebuffer(GL_FRAMEBUFFER, 0);  // GlSave's destructor (outer scope) then rebinds Unity's
+  }
+  bool ok() const { return fbo != 0; }
+  BoundFbo(const BoundFbo &) = delete;
+  BoundFbo &operator=(const BoundFbo &) = delete;
 };
 
 // Records the context our long-lived GL objects belong to (all are made on Unity's graphics thread, in its context).
@@ -304,7 +388,8 @@ bool gl_ctx_current() { return gx.gl_ctx != EGL_NO_CONTEXT && eglGetCurrentConte
 
 void clear_magenta_tex(GLuint tex) {
   GlSave save;
-  ScopedFbo fbo(tex);
+  BoundFbo fbo(tex);
+  if (!fbo.ok()) return;
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_RASTERIZER_DISCARD);
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -324,7 +409,11 @@ void read_grid_tex(GLuint tex, int w, int h, Grid *g) {
   GlSave save;
   for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {
   }  // bounded: a lost/robust context can return errors forever
-  ScopedFbo fbo(tex);
+  BoundFbo fbo(tex);
+  if (!fbo.ok()) {
+    g->gl_error = true;
+    return;
+  }
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
   for (int gy = 0; gy < kGrid; gy++) {
     for (int gxi = 0; gxi < kGrid; gxi++) {
@@ -458,7 +547,8 @@ void free_key() {
 // One full-screen, alpha-only pass over a texture (after Unity rendered it, before it is released).
 void key_tex(GLuint tex, int w, int h) {
   GlSave save;
-  ScopedFbo fbo(tex);
+  BoundFbo fbo(tex);
+  if (!fbo.ok()) return;
   GLint prog = 0, vao = 0, vp[4] = {};
   glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
   glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
@@ -598,6 +688,7 @@ bool make_textures() {
 //    survives a Stop/Start (pause/resume, A1n);
 //  - from PopulateNextFrameDesc when the session ended and restarted since the wrap (split_session_ends changed).
 void destroy_unity_textures(void *) {
+  free_fbos();  // before the textures they are attached to (swapchain images, the sink) go
   int n = 0, bad = 0;
   for (int eye = 0; eye < 2; eye++) {
     for (int i = 0; i < kMaxImages; i++) {
@@ -634,6 +725,7 @@ void destroy_unity_textures(void *) {
 }
 
 void fill_passes(UnityXRNextFrameDesc *next) {
+  const float scale = g_world_scale.load(std::memory_order_relaxed);  // one value for both eyes of a frame
   for (int eye = 0; eye < 2; eye++) {
     auto &rp = next->renderPasses[eye];
     rp.textureId = gx.tex[eye][gx.frame.idx[eye]];
@@ -645,7 +737,7 @@ void fill_passes(UnityXRNextFrameDesc *next) {
     // pose in: the eye pose in OpenXR LOCAL space, relative to the game camera (rotation and translation; Unity
     // computes the view from camera transform x this pose). The translation is in metres, the game's units are
     // not (A1m: walking moved nothing visibly), hence debug.zomg.xr.a.worldscale.
-    p.deviceAnchorToEyePose = to_unity(gx.frame.views[eye].pose, g_world_scale);
+    p.deviceAnchorToEyePose = to_unity(gx.frame.views[eye].pose, scale);
     p.projection = to_unity(gx.frame.views[eye].fov);
     p.occlusionMeshId = 0;
     p.textureArraySlice = 0;
@@ -653,7 +745,7 @@ void fill_passes(UnityXRNextFrameDesc *next) {
     auto &cp = next->cullingPasses[eye];
     cp.deviceAnchorToCullingPose = p.deviceAnchorToEyePose;
     cp.projection = p.projection;
-    cp.separation = 0.064f * g_world_scale;
+    cp.separation = 0.064f * scale;
   }
   next->renderPassesCount = 2;
   if (!gx.sink_ok) return;
@@ -693,6 +785,13 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_start(UnitySubsystemHandle, void
   // and the "first frame handed to Unity" line again.
   gx.epoch_frames = 0;
   gx.samples_logged = 0;  // each epoch gets its own pixel-check log budget
+  gx.pace_start_ns = gx.pace_next_ns = now_ns();
+  gx.pace_next_ns += 1'000'000'000LL;
+  gx.pace_secs = 0;
+  gx.last_wait_return_ns = 0;
+  gx.pace_frames = gx.pace_late = gx.pace_iv_n = 0;
+  gx.pace_iv_sum_ms = gx.pace_iv_max_ms = gx.pace_wait_sum_ms = gx.pace_pp_min_ms = gx.pace_pp_max_ms = 0;
+  g_gfx_start_count.fetch_add(1);
   gx.first_passes_logged = false;
   for (int eye = 0; eye < 2; eye++) gx.prev_hash[eye] = gx.prev_frame[eye] = gx.same_since[eye] = 0;
   if (gx.starts > 1) {
@@ -727,6 +826,47 @@ void log_gfx_status(int64_t now) {
   gx.wait_n = 0;
 }
 
+// Pacing window, graphics thread. Per frame: the interval between successive xrWaitFrame returns (the frame cadence
+// the runtime gives us), the time blocked in xrWaitFrame and the predicted display period. Once a second for kPaceSecs
+// after each graphics-thread Start, one "xr-a: pacing" line with those, the display refresh and the perf levels.
+// A1r (wake): VrApi FPS=36/72 VSnc=2 for ~16 s, our xrWaitFrame mean 21 ms instead of 7.7 ms. Interval ~27.8 ms with a
+// predicted period of ~13.9 ms means we deliver late (the runtime then halves us); a predicted period of ~27.8 ms means
+// the runtime itself chose every other vsync.
+void pace_frame(const SplitFrame &f) {
+  if (gx.pace_secs >= kPaceSecs || f.wait_return_ns == 0) return;
+  const double pp = static_cast<double>(f.predicted_period_ns) / 1e6;
+  gx.pace_frames++;
+  gx.pace_wait_sum_ms += static_cast<double>(f.wait_ns) / 1e6;
+  if (gx.pace_pp_min_ms == 0 || pp < gx.pace_pp_min_ms) gx.pace_pp_min_ms = pp;
+  if (pp > gx.pace_pp_max_ms) gx.pace_pp_max_ms = pp;
+  if (gx.last_wait_return_ns != 0) {
+    const double iv = static_cast<double>(f.wait_return_ns - gx.last_wait_return_ns) / 1e6;
+    gx.pace_iv_sum_ms += iv;
+    gx.pace_iv_n++;
+    if (iv > gx.pace_iv_max_ms) gx.pace_iv_max_ms = iv;
+    if (pp > 0 && iv > 1.5 * pp) gx.pace_late++;
+  }
+  gx.last_wait_return_ns = f.wait_return_ns;
+}
+
+void log_pacing(int64_t now) {
+  if (gx.pace_secs >= kPaceSecs || gx.pace_start_ns == 0 || now < gx.pace_next_ns) return;
+  gx.pace_next_ns += 1'000'000'000LL;
+  if (gx.pace_next_ns < now) gx.pace_next_ns = now + 1'000'000'000LL;  // after a stall, no burst of lines
+  gx.pace_secs++;
+  const PacingInfo pi = split_pacing_info();
+  LOGI("xr-a: pacing: Start #%d t+%ds: frames %" PRIu64 ", xrWaitFrame interval mean %.2f max %.2f ms, late %" PRIu64
+       " (>1.5x period), wait mean %.2f ms, predicted period %.2f..%.2f ms | refresh %.1f Hz | perf CPU/GPU %s "
+       "(%s/%s; ext %s, session #%u), notifications %u (last CPU %d GPU %d)",
+       gx.starts, gx.pace_secs, gx.pace_frames, gx.pace_iv_n ? gx.pace_iv_sum_ms / static_cast<double>(gx.pace_iv_n) : 0.0,
+       gx.pace_iv_max_ms, gx.pace_late, gx.pace_frames ? gx.pace_wait_sum_ms / static_cast<double>(gx.pace_frames) : 0.0,
+       gx.pace_pp_min_ms, gx.pace_pp_max_ms, static_cast<double>(pi.refresh_hz), perf_level_name(pi.level),
+       res_str(XR_NULL_HANDLE, pi.cpu_result), res_str(XR_NULL_HANDLE, pi.gpu_result), pi.perf_ext ? "on" : "off",
+       pi.sessions, pi.perf_events, pi.cpu_notif, pi.gpu_notif);
+  gx.pace_frames = gx.pace_late = gx.pace_iv_n = 0;
+  gx.pace_iv_sum_ms = gx.pace_iv_max_ms = gx.pace_wait_sum_ms = gx.pace_pp_min_ms = gx.pace_pp_max_ms = 0;
+}
+
 UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_populate(UnitySubsystemHandle, void *, const UnityXRFrameSetupHints *hints,
                                                          UnityXRNextFrameDesc *next) {
   uint64_t n = g_populate.fetch_add(1) + 1;
@@ -743,7 +883,9 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_populate(UnitySubsystemHandle, v
   }
   next->renderPassesCount = 0;  // until a frame is open with both images: Unity renders no XR pass
   next->mirrorBlitMode = kUnityXRMirrorBlitNone;
-  log_gfx_status(now_ns());
+  const int64_t now = now_ns();
+  log_gfx_status(now);
+  log_pacing(now);
   // A frame Unity never submitted (it can skip SubmitCurrentFrame): end it with no layer first.
   if (gx.frame.open) split_frame_end(&gx.frame, false);
   if (g_failed.load()) {
@@ -784,6 +926,7 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_populate(UnitySubsystemHandle, v
   }
   gx.wait_ms_sum += static_cast<double>(gx.frame.wait_ns) / 1e6;
   gx.wait_n++;
+  pace_frame(gx.frame);
   if (!gx.frame.ready[0] || !gx.frame.ready[1]) return kUnitySubsystemErrorCodeSuccess;  // shouldRender off
   if (gx.frame.idx[0] >= gx.count[0] || gx.frame.idx[1] >= gx.count[1]) {
     fail("acquired image index out of range (%u, %u)", gx.frame.idx[0], gx.frame.idx[1]);
@@ -814,7 +957,7 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_populate(UnitySubsystemHandle, v
          static_cast<double>(v.pose.position.x), static_cast<double>(v.pose.position.y),
          static_cast<double>(v.pose.position.z), static_cast<double>(v.fov.angleLeft),
          static_cast<double>(v.fov.angleRight), static_cast<double>(v.fov.angleUp), static_cast<double>(v.fov.angleDown),
-         static_cast<double>(gx.frame.predicted_period_ns) / 1e6, static_cast<double>(g_world_scale));
+         static_cast<double>(gx.frame.predicted_period_ns) / 1e6, static_cast<double>(g_world_scale.load()));
   }
   return kUnitySubsystemErrorCodeSuccess;
 }
@@ -1536,6 +1679,113 @@ void log_status(int64_t now) {
   }
 }
 
+// debug.zomg.xr.a.worldscale=auto, game thread (Running phase): reads the main camera once a second until it can, at
+// most kAutoTries times, then sets g_world_scale and logs the choice once. Distance used, in order:
+//  1. camera to world origin, if the origin is in front of the camera within kAutoMaxOffAxisDeg of its view axis and
+//     (with clip planes known) between near and far: the board is drawn around the origin in v57.4's menu (A1n);
+//  2. else the middle of the clip range, (near + far) / 2;
+//  3. else (or no camera after kAutoTries) kAutoScaleFallback.
+// scale = distance / kAutoViewM. With A1n's camera: |(0,-510,-726)| = 887 -> near 100 = 0.11 m, far 1300 = 1.47 m.
+struct AutoScale {
+  bool done = false;
+  int tries = 0;
+  int64_t next_ns = 0;
+};
+AutoScale g_auto;
+constexpr int kAutoTries = 30;
+constexpr float kAutoMaxOffAxisDeg = 35.0f;
+
+void resolve_auto_world_scale(int64_t now) {
+  if (!g_world_scale_auto || g_auto.done || now < g_auto.next_ns) return;
+  g_auto.next_ns = now + 1'000'000'000LL;
+  g_auto.tries++;
+  MainCameraLens lens;
+  const bool have = route_a_main_camera_lens(&lens);
+  if (!have && g_auto.tries < kAutoTries) return;  // try again in a second
+  g_auto.done = true;
+  if (!have) {
+    LOGW("xr-a: world scale auto: no main camera after %d tries; using the fallback %.1f game units per metre "
+         "(set debug.zomg.xr.a.worldscale=<number> to override)",
+         g_auto.tries, static_cast<double>(kAutoScaleFallback));
+    return;
+  }
+  const float px = lens.pos[0], py = lens.pos[1], pz = lens.pos[2];
+  const float dist = std::sqrt(px * px + py * py + pz * pz);
+  // Angle between the view axis and the direction to the origin.
+  float off_deg = -1.0f;
+  if (lens.have_fwd && dist > 1e-3f) {
+    const float fl = std::sqrt(lens.fwd[0] * lens.fwd[0] + lens.fwd[1] * lens.fwd[1] + lens.fwd[2] * lens.fwd[2]);
+    if (fl > 1e-6f) {
+      const float c = -(px * lens.fwd[0] + py * lens.fwd[1] + pz * lens.fwd[2]) / (dist * fl);
+      off_deg = std::acos(std::fmax(-1.0f, std::fmin(1.0f, c))) * 57.29578f;
+    }
+  }
+  const bool planes = lens.have_planes && std::isfinite(lens.near_plane) && std::isfinite(lens.far_plane) &&
+                      lens.near_plane > 0 && lens.far_plane > lens.near_plane;
+  const bool in_view = off_deg >= 0 && off_deg <= kAutoMaxOffAxisDeg;
+  const bool in_range = !planes || (dist > lens.near_plane && dist < lens.far_plane);
+  float d = 0;
+  const char *rule = "";
+  if (std::isfinite(dist) && dist > 0 && (in_view || !lens.have_fwd) && in_range) {
+    d = dist;
+    rule = lens.have_fwd ? "camera to world origin (origin in view)" : "camera to world origin (no forward vector)";
+  } else if (planes) {
+    d = 0.5f * (lens.near_plane + lens.far_plane);
+    rule = "middle of the clip range (world origin not in view or out of range)";
+  } else {
+    d = kAutoScaleFallback * kAutoViewM;
+    rule = "fallback (no usable distance)";
+  }
+  const float scale = std::fmax(0.01f, std::fmin(10000.0f, d / kAutoViewM));
+  g_world_scale.store(scale);
+  LOGI("xr-a: world scale auto: %.1f game units per metre (%s: %.1f units, %.1f deg off the view axis; camera (%.1f, "
+       "%.1f, %.1f) from %s); the board appears ~%.2f m away",
+       static_cast<double>(scale), rule, static_cast<double>(d), static_cast<double>(off_deg), static_cast<double>(px),
+       static_cast<double>(py), static_cast<double>(pz), lens.source, static_cast<double>(dist / scale));
+  if (planes) {
+    const float nm = lens.near_plane / scale, fm = lens.far_plane / scale;
+    LOGI("xr-a: world scale auto: clip planes near %.1f units = %.3f m, far %.1f units = %.3f m (from the eyes)%s",
+         static_cast<double>(lens.near_plane), static_cast<double>(nm), static_cast<double>(lens.far_plane),
+         static_cast<double>(fm),
+         nm > 0.3f   ? "; NOTE: near > 0.3 m, leaning in will clip the board"
+         : fm < 1.2f ? "; NOTE: far < 1.2 m, stepping back will clip the board"
+                     : "");
+  }
+}
+
+// Game-thread half of the pacing window: once a second for kPaceSecs after each graphics-thread Start, the game's own
+// update rate (MainMenu::Update calls) and the frame-rate settings it may have changed on resume. Tells "Unity's main
+// loop runs slow or is capped" apart from "the runtime halves the cadence" (the graphics-thread lines).
+struct GamePace {
+  int seen_starts = 0;
+  int secs = kPaceSecs;  // lines logged in the current window (kPaceSecs = closed)
+  int64_t next_ns = 0;
+  int updates = 0;
+};
+GamePace g_gpace;
+
+void game_pacing_tick(int64_t now) {
+  const int starts = g_gfx_start_count.load();
+  if (starts != g_gpace.seen_starts) {
+    g_gpace.seen_starts = starts;
+    g_gpace.secs = 0;
+    g_gpace.next_ns = now + 1'000'000'000LL;
+    g_gpace.updates = 0;
+  }
+  if (g_gpace.secs >= kPaceSecs) return;
+  g_gpace.updates++;
+  if (now < g_gpace.next_ns) return;
+  g_gpace.next_ns += 1'000'000'000LL;
+  if (g_gpace.next_ns < now) g_gpace.next_ns = now + 1'000'000'000LL;
+  g_gpace.secs++;
+  int32_t tfr = -999, vsc = -999;
+  route_a_frame_settings(&tfr, &vsc);
+  LOGI("xr-a: pacing (game): Start #%d t+%ds: MainMenu updates %d in the last second | Application.targetFrameRate=%d "
+       "QualitySettings.vSyncCount=%d",
+       starts, g_gpace.secs, g_gpace.updates, tfr, vsc);
+  g_gpace.updates = 0;
+}
+
 }  // namespace
 
 void route_a_early_init() {
@@ -1550,13 +1800,19 @@ void route_a_early_init() {
   }
   g_ui_sink = prop("debug.zomg.xr.a.uisink") != "0";
   const std::string ws = prop("debug.zomg.xr.a.worldscale");
-  if (!ws.empty()) {
+  g_world_scale_auto = true;
+  g_world_scale = kAutoScaleFallback;
+  if (!ws.empty() && ws != "auto") {
     char *end = nullptr;
     const float v = strtof(ws.c_str(), &end);
-    if (end != ws.c_str() && *end == '\0' && std::isfinite(v) && v >= 0.01f && v <= 1000.0f) {
+    if (end != ws.c_str() && *end == '\0' && std::isfinite(v) && v >= 0.01f && v <= 10000.0f) {
       g_world_scale = v;
+      g_world_scale_auto = false;
+      LOGI("xr-a: world scale: %.3f game units per metre (override: debug.zomg.xr.a.worldscale=%s)",
+           static_cast<double>(v), ws.c_str());
     } else {
-      LOGW("xr-a: debug.zomg.xr.a.worldscale='%s' is not a number in [0.01, 1000]; using 1", ws.c_str());
+      LOGW("xr-a: debug.zomg.xr.a.worldscale='%s' is neither auto nor a number in [0.01, 10000]; using auto",
+           ws.c_str());
     }
   }
   g_passthrough = prop("debug.zomg.xr.a.passthrough") != "0";
@@ -1580,13 +1836,44 @@ void route_a_early_init() {
   if (!rm.empty() && rm != "session" && rm != "textures") {
     LOGW("xr-a: unknown debug.zomg.xr.a.restart='%s' (session|textures); using session", rm.c_str());
   }
+  {
+    // debug.zomg.xr.a.perf: CPU/GPU level for every new session (XR_EXT_performance_settings). Default sustained_high
+    // (M2.3: the A1r half rate after wake came with a fresh session at system-default levels). off = request nothing.
+    const std::string pf = prop("debug.zomg.xr.a.perf");
+    int level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT;
+    if (pf == "off") level = -1;
+    else if (pf == "boost") level = XR_PERF_SETTINGS_LEVEL_BOOST_EXT;
+    else if (pf == "sustained_low") level = XR_PERF_SETTINGS_LEVEL_SUSTAINED_LOW_EXT;
+    else if (pf == "power_savings") level = XR_PERF_SETTINGS_LEVEL_POWER_SAVINGS_EXT;
+    else if (!pf.empty() && pf != "sustained_high")
+      LOGW("xr-a: unknown debug.zomg.xr.a.perf='%s' (sustained_high|boost|sustained_low|power_savings|off); using "
+           "sustained_high", pf.c_str());
+    // debug.zomg.xr.a.refresh: a display refresh rate (Hz) to request on every new session; unset/0 = leave it.
+    const std::string rf = prop("debug.zomg.xr.a.refresh");
+    float hz = 0;
+    if (!rf.empty() && rf != "0") {
+      char *end = nullptr;
+      const float v = strtof(rf.c_str(), &end);
+      if (end != rf.c_str() && *end == '\0' && std::isfinite(v) && v >= 60.0f && v <= 144.0f) {
+        hz = v;
+      } else {
+        LOGW("xr-a: debug.zomg.xr.a.refresh='%s' is not a rate in [60, 144] Hz; leaving the refresh rate alone",
+             rf.c_str());
+      }
+    }
+    set_pacing_request(level, hz);  // before on_il2cpp_ready starts the instance thread
+    LOGI("xr-a: pacing: perf level %s for CPU and GPU (debug.zomg.xr.a.perf), refresh %s (debug.zomg.xr.a.refresh); "
+         "one 'xr-a: pacing' line a second for %d s after each graphics-thread Start",
+         perf_level_name(level), hz > 0 ? rf.c_str() : "left alone", kPaceSecs);
+  }
   g_pixel_check = prop("debug.zomg.xr.a.pixelcheck") == "1";  // off by default: A1n/A1q Adreno SIGSEGV at a sampled frame, A1r clean without it
   set_want_passthrough(g_passthrough);  // before on_il2cpp_ready starts the instance thread
   LOGI("xr-a: route A armed: plugin '%s', display '%s', skipPresentToMainScreen=%d, UI sink pass %s "
-       "(debug.zomg.xr.a.uisink), world scale %.3f game units per metre (debug.zomg.xr.a.worldscale), passthrough %s "
+       "(debug.zomg.xr.a.uisink), world scale %s%.3f game units per metre (debug.zomg.xr.a.worldscale), passthrough %s "
        "(debug.zomg.xr.a.passthrough; alpha %s, key level %d), restart on Stop: %s (debug.zomg.xr.a.restart), pixel "
        "check %s (debug.zomg.xr.a.pixelcheck); waiting for the main menu",
-       kPluginName, kDisplayId, g_skip_present ? 1 : 0, g_ui_sink ? "on" : "off", static_cast<double>(g_world_scale),
+       kPluginName, kDisplayId, g_skip_present ? 1 : 0, g_ui_sink ? "on" : "off",
+       g_world_scale_auto ? "auto (until the camera is read: fallback) " : "", static_cast<double>(g_world_scale.load()),
        g_passthrough ? "wanted" : "off", g_pt_key ? "key" : "unity", g_pt_key_level,
        g_restart == RestartMode::Session ? "session" : "textures", g_pixel_check ? "on" : "off");
   route_a_trace_early_init();  // debug.zomg.xr.a.trace
@@ -1628,6 +1915,8 @@ void route_a_on_menu_update() {
       return;
     case Phase::Running:
       check_gfx_start(now);
+      if (!g_failed.load()) resolve_auto_world_scale(now);
+      game_pacing_tick(now);
       log_status(now);
       route_a_diag_tick(now, gm.passes_logged && !g_failed.load());  // debug.zomg.xr.a.diag; bounded, 30 s
       if (g_failed.load()) do_stop();

@@ -38,7 +38,11 @@ Static findings from M2.2, from the IL2CPP name index and `strings`/`nm` on the 
     - The game keeps resetting the camera FOV.
     - The game overwrites XR settings.
   - **AppSW** (`XR_FB_space_warp`) is the only sanctioned half-rate path. It needs motion vectors and has artifacts on alpha, which BTD6 uses heavily. Prefer 72 Hz with a lower render scale.
-- **Open: persistent GLES.** `-e unity -force-gles` is an intent extra, and a launch from the Quest library sends none. Options: a hook in Unity's argument handling, or a `boot.config`/manifest change, which needs approval.
+- **Persistent GLES (M2.3, solved).** `-e unity -force-gles` is an intent extra, and a launch from the Quest library sends none.
+  - `force-gles=1` in `boot.config` is **ignored** (A3a stayed on Vulkan).
+  - Working fix: at libzomg early init (route A, `debug.zomg.forcegles=0` disables), JNI `UnityPlayer.currentActivity` → `getIntent()` → `putExtra("unity", old + " -force-gles")`. libunity reads the extra itself over JNI after its own `JNI_OnLoad`, which runs after ours. A3d: `forcegles: via currentActivity: old extra '' -> new extra '-force-gles'` → `renderer 11 (GLES3)`. `currentActivity` was non-null; the `initJni` RegisterNatives fallback (`xr_forcegles.cpp`) has not been exercised.
+  - libunity exports no `Java_*` symbols; natives are registered via RegisterNatives (`initJni(Landroid/content/Context;ILjava/lang/String;)V`). Unity's `CommandLine:` log line does not appear in logcat.
+  - Interim only: the target is a Vulkan display provider (roadmap 3.5, user 2026-11-27).
 - **Vulkan:** the `xrsdk-pre-init-library` boot.config key still works. After CVE-2025-59489 the command-line or intent form probably doesn't, on 6000.3 (M).
 - **Stereo will be multi-pass in either route.** The multiview/instancing shader variants were probably stripped from a non-XR build (L, to verify). That doubles draw calls, which matters for M3.4.
 
@@ -167,3 +171,10 @@ File VAs in `libunity.so`, found by string xrefs (M/H). These are version-specif
   - Leading suspect (M, name-based): `Assets.Scripts.Unity.UI_New.CommonBackgroundScreen`, with `SetCamera`/`_SetCamera`, `ScreenResized(int,int,bool)`, `CreateRenderTarget`, `mainRTT`, `mainRawImg` (RawImage) and `TakeSnapshotWithBlurCB`. Its RT is probably `Screen`-sized, and the RawImage probably puts it on screen.
   - Single managed funnel: `Camera::set_targetTexture_Injected(IntPtr, IntPtr)`.
   - Not the main camera: `Stereoscope` (Vision Pro) and the `RendererToUI` previews.
+
+## M2.3 notes (A3c–A3e, 2026-11-27)
+- **World scale** `debug.zomg.xr.a.worldscale` defaults to `auto`: camera distance to the world origin / 1 m, or the middle of the clip range when the origin is off-axis. On the v57.4 menu the origin is 54.3° off the view axis, so it picks 700 units/m (near 100 → 0.143 m, far 1300 → 1.857 m). With that, content is world-locked when the user leans or walks (A3e, user). At scale 1 it looked head-locked: about 0.1 game units of head motion against a camera 890 units away.
+- **Clip cutoff:** leaning moves parts of the scene past the near and far planes (user, A3e). This is for M3.2: set the near and far planes from the diorama bounds.
+- **FBO cache:** one FBO per texture we touch, deleted at graphics-thread Stop and at texture teardown. Survives sleep/wake (A3c `FBO cache: deleted 6 FBO(s) (made 6, freed 6 in total)`).
+- **Half rate after wake is the runtime's doing:** in A3c, for 15 s after Start #2 we had `late 0` with `wait` about 21.7 ms of a 27.8 ms interval, while VrApi showed `FPS=36/72 VSnc=2`. Then `72/72 VSnc=1`. vrshell (pid 3368) runs its own session at 36/72 in the same window. `XR_EXT_performance_settings` sustained_high (`debug.zomg.xr.a.perf`, default) returns XR_SUCCESS but doesn't change this. Steady state is 72/72.
+- **Test props:** a session run needs `debug.zomg.autoround=menu` along with `debug.zomg.xr=a`, or the mod waits at the title. Leftover `debug.zomg.hotload=1` loads a stale libzomg from /sdcard (A3a/A3b were invalid because of this). Check for `HOT-LOADED` in every run.

@@ -211,7 +211,7 @@ struct Api {
   // Position probe (A1m: rotation tracked, translation not): camera transform and lens, and the view matrix URP got
   // for each XR pass (XRPass.GetViewMatrix(int)), from which the eye's world position follows.
   const MethodInfo *get_transform = nullptr, *tr_pos = nullptr, *tr_lossy = nullptr, *cam_fov = nullptr,
-                   *cam_near = nullptr, *cam_far = nullptr, *pass_view = nullptr;
+                   *cam_near = nullptr, *cam_far = nullptr, *pass_view = nullptr, *tr_fwd = nullptr;
   // Clear/alpha probe (passthrough).
   const MethodInfo *cam_clear = nullptr, *cam_bg = nullptr, *cam_hdr = nullptr, *ucd_postfx = nullptr,
                    *ucd_dither = nullptr, *gs_pipeline = nullptr, *urp_alpha_out = nullptr;
@@ -295,6 +295,7 @@ void resolve_api() {
   api.get_transform = getter(kUE, "Component", "get_transform", 0, "UnityEngine.Transform");
   api.tr_pos = getter(kUE, "Transform", "get_position", 0, "UnityEngine.Vector3");
   api.tr_lossy = getter(kUE, "Transform", "get_lossyScale", 0, "UnityEngine.Vector3");
+  api.tr_fwd = getter(kUE, "Transform", "get_forward", 0, "UnityEngine.Vector3");
   api.cam_fov = getter(kUE, "Camera", "get_fieldOfView", 0, "System.Single");
   api.cam_near = getter(kUE, "Camera", "get_nearClipPlane", 0, "System.Single");
   api.cam_far = getter(kUE, "Camera", "get_farClipPlane", 0, "System.Single");
@@ -1332,6 +1333,60 @@ void diag_tick(int64_t now, bool step3_ok) {
   g_cap_pass = kCapPass;
 }
 }  // namespace
+
+bool route_a_frame_settings(int32_t *target_fps, int32_t *vsync_count) {
+  static const MethodInfo *tfr = getter(kUE, "Application", "get_targetFrameRate", 0, "System.Int32");
+  static const MethodInfo *vsc = getter(kUE, "QualitySettings", "get_vSyncCount", 0, "System.Int32");
+  *target_fps = *vsync_count = -999;
+  bool any = false;
+  if (static_owner_inited(tfr)) any = get_val(tfr, nullptr, target_fps) || any;
+  if (static_owner_inited(vsc)) any = get_val(vsc, nullptr, vsync_count) || any;
+  return any;
+}
+
+bool route_a_main_camera_lens(MainCameraLens *out) {
+  *out = MainCameraLens{};
+  resolve_api();
+  Il2CppObject *cam = nullptr;
+  const Cbs c = read_cbs();
+  if (c.cam != nullptr) {
+    cam = c.cam;
+    out->source = "CommonBackgroundScreen._camera";
+  } else if (g_main_native.load() != 0 && static_owner_inited(api.all_cameras)) {
+    cam = camera_by_native(g_main_native.load(), nullptr);
+    out->source = "notarget's main camera";
+  } else if (static_owner_inited(api.all_cameras)) {
+    // The only enabled Game camera (type 1) in Camera.allCameras; none or several: no answer.
+    Il2CppObject *arr = get_obj(api.all_cameras, nullptr);
+    const uint64_t n = arr ? il::read_field<uint64_t>(arr, kArrayMaxLength) : 0;
+    int games = 0;
+    for (uint64_t i = 0; i < n && i < 64; i++) {
+      auto *k = il::read_field<Il2CppObject *>(arr, kArrayData + 8 * i);
+      int32_t type = -1;
+      if (k != nullptr && get_val(api.cam_type, k, &type) && type == 1) {
+        games++;
+        cam = k;
+      }
+    }
+    if (games != 1) cam = nullptr;
+    out->source = "the only Game camera in Camera.allCameras";
+  }
+  if (cam == nullptr) return false;
+  Il2CppObject *tr = get_obj(api.get_transform, cam);
+  Vec3 p{NAN, NAN, NAN}, f{NAN, NAN, NAN};
+  if (tr == nullptr || !get_val(api.tr_pos, tr, &p)) return false;
+  out->pos[0] = p.x;
+  out->pos[1] = p.y;
+  out->pos[2] = p.z;
+  out->have_fwd = get_val(api.tr_fwd, tr, &f) && std::isfinite(f.x) && std::isfinite(f.y) && std::isfinite(f.z);
+  if (out->have_fwd) {
+    out->fwd[0] = f.x;
+    out->fwd[1] = f.y;
+    out->fwd[2] = f.z;
+  }
+  out->have_planes = get_val(api.cam_near, cam, &out->near_plane) && get_val(api.cam_far, cam, &out->far_plane);
+  return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
+}
 
 void route_a_diag_tick(int64_t now, bool step3_ok) {
   diag_tick(now, step3_ok);

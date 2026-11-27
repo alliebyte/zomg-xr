@@ -408,7 +408,10 @@ void early_init() {
   }
 #if ZOMG_XR_A
   // Route A: the swap hook below only counts (Unity's XR display drives the frames); the provider is armed here.
-  if (g_mode == Mode::RouteA) route_a_early_init();
+  if (g_mode == Mode::RouteA) {
+    force_gles_early();
+    route_a_early_init();
+  }
 #endif
   // libEGL is already loaded (zygote preloads it for HWUI); if not, ShadowHook installs it on load.
   void *stub = shadowhook_hook_sym_name("libEGL.so", "eglSwapBuffers", reinterpret_cast<void *>(&hooked_swap),

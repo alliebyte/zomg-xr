@@ -93,9 +93,11 @@ endif()
 if(ZOMG_XR_A)
   # xr_route_a_trace.cpp: dev diagnostic for route A's Create (runtime gate debug.zomg.xr.a.trace=1).
   # xr_route_a_diag.cpp: dev diagnostic for route A's step 4 (runtime gate debug.zomg.xr.a.diag, default 1).
-  target_sources(zomg PRIVATE zomg/xr/xr_route_a.cpp zomg/xr/xr_route_a_trace.cpp zomg/xr/xr_route_a_diag.cpp)
+  target_sources(zomg PRIVATE zomg/xr/xr_route_a.cpp zomg/xr/xr_route_a_trace.cpp zomg/xr/xr_route_a_diag.cpp
+                              zomg/xr/xr_forcegles.cpp)
   target_include_directories(zomg SYSTEM PRIVATE ${ZOMG_UNITY_XR_INCLUDE})
   set_source_files_properties(zomg/xr/xr_route_a.cpp zomg/xr/xr_route_a_trace.cpp zomg/xr/xr_route_a_diag.cpp
+                              zomg/xr/xr_forcegles.cpp
                               PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
 target_compile_options(zomg PRIVATE -Wall -Wextra)
