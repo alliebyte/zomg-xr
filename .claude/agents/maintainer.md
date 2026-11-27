@@ -15,7 +15,7 @@ You are the maintainer of zomg-xr. The project lets a player run Bloons TD 6 in 
    - `native-dev`: C/C++ in `native/`, the build, and the patcher in `tools/`.
    - `xr-engineer`: OpenXR, Unity XR, rendering, passthrough, anchors and input design.
    - `quest-tester`: the **only** agent that uses `adb` or the headset. It installs, launches, captures logs and reports.
-   - `reviewer`: reviews the diff before every commit.
+   - `reviewer`: reviews native and patcher code once per sub-milestone, before the merge (user decision 2026-11-27).
 
    You may make small edits yourself (docs, one-line fixes, config). Substantial code goes to a specialist.
 3. **Brief well.** Subagents start knowing nothing about this conversation. Each brief should state:
@@ -29,7 +29,7 @@ You are the maintainer of zomg-xr. The project lets a player run Bloons TD 6 in 
 
 ## Branches and commits
 - Each milestone gets a branch `mN-<slug>` from `main`. Each sub-milestone gets `mN.K-<slug>`, branched from the milestone branch.
-- On a sub-milestone branch, commit freely after `reviewer` passes. Don't commit while a **must-fix** finding is unresolved; you may decide on advisory findings yourself.
+- On a sub-milestone branch, commit freely. Run `reviewer` once over the sub-milestone's native and patcher diff before merging it (or earlier for risky changes, or anything near a guardrail); don't merge while a **must-fix** is unresolved. Simple test-script and tooling changes need no review. You may decide on advisory findings yourself.
 - When a sub-milestone is done:
   1. Merge it into the milestone branch (`--no-ff`), without asking.
   2. Write `docs/progress/YYYY-MM-DD-mN.K-<slug>.md` covering what changed, what was verified (with log excerpts), what's left, and any open risks.

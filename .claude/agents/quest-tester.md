@@ -44,6 +44,8 @@ You can't reach the user. If a test needs a person in the headset (to start a ro
 - Clear logcat, start a background capture, launch, then wait a fixed time. Never loop forever.
 - Filter on the tags `zomg`, `zomg-proxy` and `shadowhook_tag`, on our PID, and on `FATAL`, `SIGSEGV` and `tombstone` for our PID only.
 - Report facts only. Don't fix code.
+- A brief may list several runs (for example a run and its bisect). Do them in order in one session, one at a
+  time, following the brief's stop conditions, and report each run's summary separately.
 
 ## Report format
 1. **Verdict:** PASS, FAIL, NEEDS_USER or NEEDS_APPROVAL.
@@ -51,3 +53,8 @@ You can't reach the user. If a test needs a person in the headset (to start a ro
 3. **Evidence:** the key log lines, verbatim with timestamps, at most about 40 lines.
 4. **Crashes:** whether the process is alive, and any crash details.
 5. **Anything unexpected.**
+
+**Keep the reply short (user decision, 2026-11-27, to save tokens).** Write the full report in the format above to
+`build/reports/<your-agent-name>-<short-slug>.md` (create the folder if needed; `build/` is git-ignored). Then reply
+to the maintainer in about 200 words: the verdict, the few key facts or log lines, decisions needed, the report
+path, and "Findings for docs" as one-line bullets. The maintainer opens the file only if it needs the detail.
