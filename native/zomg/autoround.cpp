@@ -71,6 +71,7 @@ enum class State { Off, WaitTitle, WaitMenu, Loaded, Running, Done, GaveUp };
 
 struct Config {
   bool on = false;
+  bool menu_only = false;  // debug.zomg.autoround=menu: title -> main menu, then stop (no match)
   std::string map = "Tutorial";
   std::string difficulty;  // empty: read DifficultyType::Easy, fallback "Easy"
 };
@@ -783,6 +784,11 @@ void on_menu_update() {
   int64_t now = now_ms();
   if (g.menu_first_ms == 0) {
     g.menu_first_ms = now;
+    if (g.cfg.menu_only) {
+      g.state = State::Done;  // driver never acts again; the hook keeps forwarding to xr::on_menu_update()
+      LOGI("autoround: menu mode: reached main menu; stopping");
+      return;
+    }
     LOGI("autoround: MainMenu is live; starting in %lld ms", static_cast<long long>(kMenuDelayMs));
     return;
   }
@@ -815,12 +821,15 @@ void on_round_end(Il2CppObject *sim, int round, int highest) {
 }
 
 void install_hooks() {
-  if (get_prop("debug.zomg.autoround") != "1") return;  // gate off: nothing installed, nothing logged
+  std::string mode = get_prop("debug.zomg.autoround");
+  if (mode != "1" && mode != "menu") return;  // gate off: nothing installed, nothing logged
   g.cfg.on = true;
+  g.cfg.menu_only = mode == "menu";
   std::string map = get_prop("debug.zomg.autoround.map");
   if (!map.empty()) g.cfg.map = map;
   g.cfg.difficulty = get_prop("debug.zomg.autoround.difficulty");
-  LOGI("autoround: enabled (map='%s' difficulty='%s' mode=Standard)", g.cfg.map.c_str(),
+  if (g.cfg.menu_only) LOGI("autoround: enabled in menu mode (title -> main menu only; no match will be started)");
+  else LOGI("autoround: enabled (map='%s' difficulty='%s' mode=Standard)", g.cfg.map.c_str(),
        g.cfg.difficulty.empty() ? "(game default Easy)" : g.cfg.difficulty.c_str());
   g.state = State::WaitTitle;
 

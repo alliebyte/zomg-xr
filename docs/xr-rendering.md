@@ -10,6 +10,10 @@ Static findings from M2.2, from the IL2CPP name index and `strings`/`nm` on the 
   - Route A may **add** `assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json` to `base.apk`. That's a new file of our own; no game asset is modified.
   - The Unity XR SDK headers (Unity Companion License) are **downloaded at build time into `build/cache/` and never committed**.
   - Any `boot.config` change still needs a separate approval.
+- **Header source (2026-11-26):** `tools/unity_xr_headers.py` fetches 8 headers plus Unity's LICENSE from `googlevr/cardboard@8bd424da7f1e` `third_party/unity_plugin_api/`, pinned by SHA-256, into `build/cache/unity-xr-sdk-8bd424da7f1e/`.
+  - These are Unity 2020.3–2021.2 layouts under fixed GUIDs. Our own structs are zero-padded (`Zeroed<T>`); structs Unity allocates must still match 6000.3.
+  - **Licence caveat:** Unity Companion License v1.3, clause 1, permits use "in connection with" content under a valid Unity Engine License. A mod of someone else's Unity game doesn't obviously fit that wording. We redistribute nothing.
+  - The user chose to proceed with these headers (option 1). Revisit before any public release (M7).
 - **Don't use** Unity's `libUnityOpenXR.so`, which is under the Unity Package Distribution License.
 - **Prior art** (both GPL-3.0; read them, don't copy code): uuvr (route A on PC) and UnityVRMod (route B, D3D11).
 - **Stereo will be multi-pass in either route.** The multiview/instancing shader variants were probably stripped from a non-XR build (L, to verify). That doubles draw calls, which matters for M3.4.

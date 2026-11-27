@@ -1,5 +1,5 @@
 // Dev-only auto-round driver (roadmap M1.5). Compiled only with -DZOMG_DEV_AUTOROUND=1 (CMake option
-// ZOMG_DEV_AUTOROUND, default ON for development). Runtime gate: system property debug.zomg.autoround=1.
+// ZOMG_DEV_AUTOROUND, default ON for development). Runtime gate: system property debug.zomg.autoround=1 (full round) or =menu (title to main menu only).
 // With the gate off, or in a build without the option, it installs no hooks and the game is untouched.
 // When the option is OFF the functions below are empty inline stubs and no autoround code or strings
 // are in the binary.
