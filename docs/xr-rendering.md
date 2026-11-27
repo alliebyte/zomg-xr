@@ -138,3 +138,13 @@ File VAs in `libunity.so`, found by string xrefs (M/H). These are version-specif
   - The dlopen wrapper reads `dlerror` only when `log_error` is set.
   - `RegisterPlugin(handle, table)` returns void.
 - **Signature policy for libunity hooks:** pin the build-id plus an FNV-1a-64 hash of N bytes at each offset. **Never put raw game bytes in source or logs.** Hashing scripts stay in the scratchpad.
+- **Plugin path resolution (il2cpp-scout, static, H unless noted):**
+  - **`ResolvePath` (`+0xabf0d4`):**
+    - `"unity"` returns libunity's own path;
+    - otherwise it calls `Lookup(name, &out, log=false)` (`+0xabf26c`);
+    - on failure, if the name starts with `lib`, it calls `Lookup(name+3, &out, log=true)`;
+    - otherwise it returns the name unchanged, which means **not found**.
+  - **`Lookup`** calls `global.getClass().getClassLoader().findLibrary(name)`. The global jobject is at `+0x1bd3480` (M: the UnityPlayer object).
+  - **`FindPlugin` caches misses for the life of the process** (map at `+0x1bc0280`). It strips `.dll`/`.so`/`.lib`/`.dylib`/`.bundle` and retries.
+  - **An absolute-path `libraryName` can never work.** `libzomg` and `libzomg.so` both end up as the same `zomg` lookup.
+  - **A1f:** `findLibrary("zomg")` failed, cause unknown. xr-engineer is adding a probe, plus a pinned fallback hook on `Lookup` (`debug.zomg.xr.a.resolve`, default on in mode `a`).
