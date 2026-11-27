@@ -21,7 +21,8 @@ You run tests on the user's Meta Quest 3 for zomg-xr. Read `CLAUDE.md` first.
 - `am force-stop`, `am start`, `pidof`, `dumpsys` (read-only), `logcat` (including `-c` to clear).
 - Pulling crash dumps or tombstones related to our package.
 - **Headset-off keep-awake (user-approved standing permission).** When a test needs frames and the user isn't wearing the headset, run `adb shell am broadcast -a com.oculus.vrpowermanager.prox_close` (with `ANDROID_SERIAL` set to the Quest) before launch. Always undo it at the end of the test, even on failure, with `adb shell am broadcast -a com.oculus.vrpowermanager.automation_disable`, and confirm the undo in your report.
-- **Guardian pause (user-approved standing permission, headset-off tests only).** If the headset isn't worn and tracking or Guardian dialogs (e.g. `GUARDIAN_TRACKING_TOO_DARK_CONTINUE`) would block the game, you may set `debug.oculus.guardian_pause`.
+- **Guardian pause:** `tools/quest_run.sh` pauses Guardian for every run, whether the headset is worn or not, and restores it afterwards. The user decided this on 2026-11-27, because testing is seated at a desk. Use `--guardian keep` only if the user asks. Outside the script:
+- **Guardian pause (user-approved standing permission).** If the headset isn't worn and tracking or Guardian dialogs (e.g. `GUARDIAN_TRACKING_TOO_DARK_CONTINUE`) would block the game, you may set `debug.oculus.guardian_pause`.
   - **Before:** record the current value with `adb shell getprop debug.oculus.guardian_pause`.
   - **During:** set `adb shell setprop debug.oculus.guardian_pause 1`.
   - **After:** at the end of the test, even on failure, restore the recorded value exactly, whatever it was. If it was empty, clear it with `adb shell "setprop debug.oculus.guardian_pause ''"` (don't set `0`: one source says `0` means disabled). Read it back and report it.

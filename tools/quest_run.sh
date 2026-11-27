@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # One-call Quest 3 test run: keep-awake, props, launch, logcat capture, cleanup, validity summary.
 #
-# usage: tools/quest_run.sh --name A1i [--headset off|worn] [--prop KEY=VALUE ...]
+# usage: tools/quest_run.sh --name A1i [--headset off|worn] [--guardian pause|keep] [--prop KEY=VALUE ...]
 #                           [--clear-prop KEY ...] [--extras "-e unity -force-gles"]
 #                           [--secs 100] [--grep 'regex'] [--no-cleanup]
 #
 #   --name      run name; log goes to build/logs/m2.2<name>.log (required)
-#   --headset   off: headset not worn, sets debug.oculus.guardian_pause=1 for the run.
-#               worn (default): refuses to run if guardian_pause is set.
+#   --headset   off: headset not worn; worn (default): user wearing it (affects the validity check).
+#   --guardian  pause (default): debug.oculus.guardian_pause=1 for the run, restored after, worn or not
+#               (user decision: seated desk testing). keep: leave Guardian on; refuses if it is paused.
 #   --prop      setprop KEY=VALUE before launch (repeatable). Cleared again in cleanup,
 #               except debug.zomg.hotload, which is left as set.
 #   --clear-prop  clear KEY before launch (repeatable)
@@ -21,7 +22,7 @@
 # Exit: 0 valid, 2 INVALID, 3 data wiped (firstInstallTime changed), 1 error.
 # Never uninstalls, clears data, deletes device files, reads keys/ or pushes assets.
 # Call it directly (tools/quest_run.sh ...). Do not run it with zsh or source it: it needs bash.
-# --secs is capped at 540. --prop/--clear-prop refuse debug.oculus.* (use --headset for guardian_pause).
+# --secs is capped at 540. --prop/--clear-prop refuse debug.oculus.* (use --guardian for guardian_pause).
 # --extras accepts only letters, digits, space and _ . , : / = + -. One run at a time (lock dir).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,7 +30,7 @@ PKG=com.ninjakiwi.bloonstd6
 ACTIVITY=com.unity3d.player.UnityPlayerActivity
 SERIAL="${ANDROID_SERIAL:-2G0YC5ZFCB025C}"
 
-NAME=""; HEADSET=worn; EXTRAS=""; SECS=100; GREP_RE=""; NO_CLEANUP=0
+NAME=""; HEADSET=worn; GUARDIAN=pause; EXTRAS=""; SECS=100; GREP_RE=""; NO_CLEANUP=0
 PROP_ARGS=(); CLEAR_ARGS=()
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
@@ -40,6 +41,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --name) [ $# -ge 2 ] || die "--name needs a value"; NAME="$2"; shift 2 ;;
     --headset) [ $# -ge 2 ] || die "--headset needs a value"; HEADSET="$2"; shift 2 ;;
+    --guardian) [ $# -ge 2 ] || die "--guardian needs a value"; GUARDIAN="$2"; shift 2 ;;
     --prop) [ $# -ge 2 ] || die "--prop needs KEY=VALUE"; PROP_ARGS+=("$2"); shift 2 ;;
     --clear-prop) [ $# -ge 2 ] || die "--clear-prop needs KEY"; CLEAR_ARGS+=("$2"); shift 2 ;;
     --extras) [ $# -ge 2 ] || die "--extras needs a value"; EXTRAS="$2"; shift 2 ;;
@@ -54,18 +56,19 @@ done
 [ -n "$NAME" ] || die "--name is required"
 case "$NAME" in *[!A-Za-z0-9_.-]*) die "--name may only contain letters, digits, _ . -" ;; esac
 case "$HEADSET" in off|worn) ;; *) die "--headset must be off or worn" ;; esac
+case "$GUARDIAN" in pause|keep) ;; *) die "--guardian must be pause or keep" ;; esac
 case "$SECS" in ''|*[!0-9]*) die "--secs must be a whole number" ;; esac
 [ "${#SECS}" -le 4 ] || die "--secs is too long (max 540)"
 SECS=$((10#$SECS))
 [ "$SECS" -le 540 ] || die "--secs max is 540 (got $SECS)"
 case "$EXTRAS" in *[!A-Za-z0-9\ _.,:/=+-]*) die "--extras may only contain letters, digits, space and _ . , : / = + -" ;; esac
 
-# Property keys: start with a letter, [A-Za-z0-9_.-] only, never debug.oculus.* (guardian_pause is --headset's job).
+# Property keys: start with a letter, [A-Za-z0-9_.-] only, never debug.oculus.* (guardian_pause is --guardian's job).
 check_key() {
   case "$1" in [A-Za-z]*) ;; *) die "bad property key '$1' (must start with a letter)" ;; esac
   case "$1" in *[!A-Za-z0-9_.-]*) die "bad property key '$1'" ;; esac
   case "$(printf '%s' "$1" | tr 'A-Z' 'a-z')" in
-    debug.oculus.*) die "property '$1' is refused: debug.oculus.* is managed only through --headset" ;;
+    debug.oculus.*) die "property '$1' is refused: debug.oculus.* is managed only through --guardian" ;;
   esac
 }
 
@@ -183,17 +186,18 @@ log "device $SERIAL ($MODEL); $INSTALL_BEFORE"
 # ---- 2. keep-awake / guardian ----
 GUARD_PREV="$(getprop_ debug.oculus.guardian_pause)"
 case "$GUARD_PREV" in ''|0|1) ;; *) die "debug.oculus.guardian_pause has unexpected value '$GUARD_PREV' (expected empty, 0 or 1); fix it by hand" ;; esac
-if [ "$HEADSET" = worn ]; then
-  [ -z "$GUARD_PREV" ] || die "headset=worn but debug.oculus.guardian_pause is '$GUARD_PREV'; clear it first (adb shell \"setprop debug.oculus.guardian_pause ''\")"
-fi
 A shell am broadcast -a com.oculus.vrpowermanager.prox_close >/dev/null || die "prox_close broadcast failed"
-if [ "$HEADSET" = off ]; then
+# Guardian is paused for every run unless --guardian keep (user decision 2026-11-27: seated desk
+# testing; the headset on the desk sits outside the boundary and pauses the game).
+if [ "$GUARDIAN" = pause ]; then
   if [ "$GUARD_PREV" = 1 ]; then
     log "WARNING: leftover debug.oculus.guardian_pause=1 from an earlier run; will restore it to empty"
     GUARD_PREV=""
   fi
   GUARD_SET=1
   A shell "setprop debug.oculus.guardian_pause 1"
+elif [ -n "$GUARD_PREV" ]; then
+  die "--guardian keep but debug.oculus.guardian_pause is '$GUARD_PREV'; clear it first (adb shell \"setprop debug.oculus.guardian_pause ''\")"
 fi
 
 # ---- 3. props ----
