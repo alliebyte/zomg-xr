@@ -14,7 +14,9 @@
 
 namespace zomg::xr {
 
-enum class Mode { Off, Probe, Session };
+// Session: prototype B (debug.zomg.xr=1). RouteA: prototype A (debug.zomg.xr=a), Unity's XR display subsystem
+// driven by our display provider (xr_route_a.cpp); the swap hook then only counts.
+enum class Mode { Off, Probe, Session, RouteA };
 Mode mode();            // fixed after early_init()
 bool call_orig_swap();  // debug.zomg.xr.origswap != "0"
 
@@ -130,6 +132,46 @@ void render_thread_tick(EGLDisplay dpy, EGLSurface surf, DrawFn draw, ReleaseFn 
 // True once XR has been disabled or stopped; the hook then only forwards to the original swap.
 bool xr_finished();
 
+// ---- Split frame API for route A (xr_session.cpp). Unity's graphics thread only, with Unity's EGL context
+// current (the XR display provider's graphics-thread callbacks). Shares the instance thread, session creation,
+// event pump and teardown rules with prototype B; each call restores Unity's EGL binding before returning.
+// Creates the session and swapchains with the current EGL context once the instance is ready. True if the
+// session exists; false if the instance isn't ready yet (*not_yet = true) or XR is finished/disabled.
+// `before_teardown` (may be null) runs once, right before the swapchains are destroyed, only on a teardown with
+// the session's EGL context current (never on the leak path, where the swapchain images stay valid): route A
+// destroys the Unity textures that wrap the swapchain images there, so Unity never holds a deleted GL name.
+bool split_ensure_session(bool *not_yet, ReleaseFn before_teardown, void *user);
+struct SwapchainInfo {
+  int32_t width = 0, height = 0;
+  int64_t format = 0;  // GL internal format
+  uint32_t count = 0;  // images
+  const XrSwapchainImageOpenGLESKHR *images = nullptr;
+};
+bool swapchain_info(int eye, SwapchainInfo *out);  // false before the session exists
+struct SplitFrame {
+  bool open = false;  // xrBeginFrame succeeded; split_frame_end must be called
+  bool should_render = false;
+  bool tracked = false;  // views located with valid position and orientation
+  bool ready[2] = {false, false};  // image acquired and waited: Unity may render into idx[eye]
+  uint32_t idx[2] = {0, 0};
+  XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};  // LOCAL space
+  XrTime display_time = 0;
+  int64_t wait_ns = 0, predicted_period_ns = 0;
+};
+// Pumps events and, while the session runs, waits for and begins a frame; when it should render and tracking
+// is valid, locates both views and acquires+waits both swapchain images. Any failure disables XR (logged).
+// Returns f->open.
+bool split_frame_begin(SplitFrame *f);
+// Releases the acquired images and ends the frame: one projection layer if `submit_layer` and both eyes are
+// ready, else 0 layers. No-op if !f->open. Returns true if a layer was submitted.
+bool split_frame_end(SplitFrame *f, bool submit_layer);
+// Route A failed: end our use of OpenXR. Logs "xr: disabled: <reason>" and tears down like disable(): with the
+// session's context current it destroys everything, so the runtime sees the session end (before_teardown runs
+// first); otherwise it leaks everything and the session stays alive without frames. No frame may be open. Restores Unity's EGL binding. Returns true
+// once XR is finished (now or before); false while the instance thread still owns the state (instance not ready
+// yet), in which case the caller may retry later.
+bool split_disable(const char *reason);
+
 // ---- Pbuffer stand-in for Unity's EGL window surface (xr_egl.cpp)
 // From early_init (probe and session modes). Reads debug.zomg.xr.pbuffer (auto|on|off, default auto) and
 // hooks libEGL's eglCreateWindowSurface/eglDestroySurface, acting only on calls made from libunity.so.
@@ -148,5 +190,15 @@ EglSurfaceCounts egl_surface_counts();
 
 // ---- Probes (xr_probe.cpp)
 void run_probes_once();
+
+#if ZOMG_XR_A
+// ---- Route A (xr_route_a.cpp; compiled only with ZOMG_XR_A)
+// From early_init in mode a (Java main thread, before our threads exist): reads debug.zomg.xr.a.* and marks
+// this copy of libzomg as the one Unity's UnityPluginLoad must reach.
+void route_a_early_init();
+// From the MainMenu::Update hook (game thread): finds, creates and starts our XR display subsystem, then logs
+// its status every 5 s, and stops it after a failure.
+void route_a_on_menu_update();
+#endif
 
 }  // namespace zomg::xr

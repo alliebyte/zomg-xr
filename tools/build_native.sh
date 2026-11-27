@@ -28,12 +28,30 @@ if [ "$XR" = "ON" ]; then
   }
   XR_INCLUDE="$XR_CACHE/include"
 fi
+# ZOMG_XR_A=OFF drops route A of the XR spike (no Unity XR SDK headers needed). Default ON; forced OFF without ZOMG_XR.
+XR_A_UC="$(printf '%s' "${ZOMG_XR_A:-ON}" | tr '[:lower:]' '[:upper:]')"
+case "$XR_A_UC" in
+  ON|1|TRUE|YES|Y) XR_A=ON ;;
+  OFF|0|FALSE|NO|N) XR_A=OFF ;;
+  *) echo "build_native.sh: ZOMG_XR_A must be ON or OFF (got '${ZOMG_XR_A}')"; exit 1 ;;
+esac
+[ "$XR" = "ON" ] || XR_A=OFF
+UNITY_XR_INCLUDE=""
+if [ "$XR_A" = "ON" ]; then
+  # Re-verifies the cached Unity XR SDK headers against the pinned hashes (never downloads).
+  UNITY_XR_INCLUDE="$(python3 -I "$ROOT/tools/unity_xr_headers.py" --check)" || {
+    echo "build_native.sh: the Unity XR SDK header cache is missing or doesn't match the pin."
+    echo "  fix: python3 tools/unity_xr_headers.py   (or build without route A: ZOMG_XR_A=OFF tools/build_native.sh)"
+    exit 1
+  }
+fi
 
 cmake -S "$ROOT/native" -B "$ROOT/build/cmake" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-32 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DZOMG_DEV_HOTLOAD="$HOTLOAD" -DZOMG_DEV_AUTOROUND="$AUTOROUND" \
-  -DZOMG_XR="$XR" -DZOMG_OPENXR_INCLUDE="$XR_INCLUDE"
+  -DZOMG_XR="$XR" -DZOMG_OPENXR_INCLUDE="$XR_INCLUDE" \
+  -DZOMG_XR_A="$XR_A" -DZOMG_UNITY_XR_INCLUDE="$UNITY_XR_INCLUDE"
 cmake --build "$ROOT/build/cmake"
 
 mkdir -p "$ROOT/build/native"

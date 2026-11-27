@@ -770,4 +770,222 @@ void render_thread_tick(EGLDisplay dpy, EGLSurface surf, DrawFn draw, ReleaseFn 
   }
 }
 
+// ---- Split frame API (route A) -----------------------------------------------------------------------
+// The same objects and rules as render_thread_tick, cut at the point where Unity renders: begin (wait, begin,
+// locate, acquire) in the display provider's PopulateNextFrameDesc, end (release, xrEndFrame) in its
+// SubmitCurrentFrame. Prototype B's tick is untouched.
+namespace {
+
+// Unity's binding, saved on entry and restored on every return (as render_thread_tick does).
+struct SplitGuard {
+  EglBinding eb;
+  SplitGuard() { eb.save(); }
+  ~SplitGuard() {
+    if (eb.ensure("an XR call (route A)")) return;
+    if (!xr_finished()) {
+      disable_leak("could not restore Unity's EGL binding after an XR call (egl error 0x%x)", eglGetError());
+    } else {
+      LOGE("xr: could not restore Unity's EGL binding after XR teardown (egl error 0x%x)", eglGetError());
+    }
+  }
+};
+
+// Releases a waited image. Returns false and fills `why` on failure.
+bool release_image(int eye, char *why, size_t why_len) {
+  XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+  XrResult r = g_fn.xrReleaseSwapchainImage(g.sc[eye].handle, &ri);
+  if (XR_FAILED(r)) {
+    snprintf(why, why_len, "xrReleaseSwapchainImage(eye %d): %s", eye, rs(r));
+    return false;
+  }
+  return true;
+}
+
+// Acquire + wait. On a failure the image is not usable; a timed-out image must not be released (spec).
+bool acquire_image(int eye, uint32_t *idx, char *why, size_t why_len) {
+  Swapchain &s = g.sc[eye];
+  XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+  XrResult r = g_fn.xrAcquireSwapchainImage(s.handle, &ai, idx);
+  if (XR_FAILED(r) || *idx >= s.images.size()) {
+    snprintf(why, why_len, "xrAcquireSwapchainImage(eye %d): %s idx=%u", eye, rs(r), *idx);
+    return false;
+  }
+  XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+  wi.timeout = kImageWaitTimeout;
+  for (int a = 0; a < kImageWaitAttempts; a++) {
+    r = g_fn.xrWaitSwapchainImage(s.handle, &wi);
+    if (r != XR_TIMEOUT_EXPIRED) break;
+  }
+  if (r != XR_SUCCESS) {
+    snprintf(why, why_len, "xrWaitSwapchainImage(eye %d): %s", eye, rs(r));
+    return false;
+  }
+  return true;
+}
+
+// Ends an open frame. Caller holds a SplitGuard and has checked the context.
+bool end_frame_locked(SplitFrame *f, bool submit_layer) {
+  f->open = false;
+  char why[256] = "";
+  bool failed = false;
+  for (int eye = 0; eye < 2; eye++) {
+    if (f->ready[eye] && !release_image(eye, why, sizeof why)) failed = true;
+  }
+  XrCompositionLayerProjectionView pv[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                            {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+  XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+  const XrCompositionLayerBaseHeader *layers[1] = {reinterpret_cast<const XrCompositionLayerBaseHeader *>(&layer)};
+  uint32_t layer_count = 0;
+  if (submit_layer && !failed && f->ready[0] && f->ready[1]) {
+    for (int eye = 0; eye < 2; eye++) {
+      pv[eye].pose = f->views[eye].pose;
+      pv[eye].fov = f->views[eye].fov;
+      pv[eye].subImage.swapchain = g.sc[eye].handle;
+      pv[eye].subImage.imageRect.offset = {0, 0};
+      pv[eye].subImage.imageRect.extent = {g.sc[eye].width, g.sc[eye].height};
+      pv[eye].subImage.imageArrayIndex = 0;
+    }
+    layer.space = g.space;
+    layer.viewCount = 2;
+    layer.views = pv;
+    layer_count = 1;
+  }
+  f->ready[0] = f->ready[1] = false;
+  XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
+  fei.displayTime = f->display_time;
+  fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+  fei.layerCount = layer_count;
+  fei.layers = layer_count ? layers : nullptr;
+  XrResult r = g_fn.xrEndFrame(g.session, &fei);
+  if (failed) {
+    if (XR_FAILED(r)) LOGW("xr: xrEndFrame after the failure below also failed: %s", rs(r));
+    disable("%s", why);
+    return false;
+  }
+  if (XR_FAILED(r)) {
+    disable("xrEndFrame: %s", rs(r));
+    return false;
+  }
+  g.frames++;
+  if (layer_count == 1 && !g.first_layer_logged) {
+    g.first_layer_logged = true;
+    LOGI("xr: first projection layer submitted (route A, frame %llu, %dx%d per eye)",
+         static_cast<unsigned long long>(g.frames), g.sc[0].width, g.sc[0].height);
+  }
+  return layer_count == 1;
+}
+
+}  // namespace
+
+bool split_ensure_session(bool *not_yet, ReleaseFn before_teardown, void *user) {
+  *not_yet = false;
+  int ph = g.phase.load(std::memory_order_acquire);
+  if (ph == kSessionCreated) return true;
+  if (ph != kInstanceReady) {
+    *not_yet = ph == kIdle || ph == kInstanceStarting;
+    return false;
+  }
+  SplitGuard guard;
+  // destroy_session_objects() calls g.release before it destroys the swapchains, and only on a safe teardown.
+  g.release = before_teardown;
+  g.release_user = user;
+  return create_session(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW));
+}
+
+bool split_disable(const char *reason) {
+  int ph = g.phase.load(std::memory_order_acquire);
+  if (ph == kDisabled || ph == kStopped) return true;
+  if (ph != kInstanceReady && ph != kSessionCreated) return false;  // the instance thread still owns g
+  SplitGuard guard;
+  if (ph == kSessionCreated && eglGetCurrentContext() != g.ctx) {
+    disable_leak("%s (and Unity's EGL context changed: %p -> %p)", reason, g.ctx, eglGetCurrentContext());
+  } else {
+    disable("%s", reason);  // kInstanceReady: no session objects, only the instance is destroyed
+  }
+  return true;
+}
+
+bool swapchain_info(int eye, SwapchainInfo *out) {
+  if (eye < 0 || eye > 1 || g.phase.load(std::memory_order_acquire) != kSessionCreated) return false;
+  const Swapchain &s = g.sc[eye];
+  *out = SwapchainInfo{s.width, s.height, g.format, static_cast<uint32_t>(s.images.size()), s.images.data()};
+  return true;
+}
+
+bool split_frame_begin(SplitFrame *f) {
+  *f = SplitFrame{};
+  if (g.phase.load(std::memory_order_acquire) != kSessionCreated) return false;
+  SplitGuard guard;
+  EGLContext cur = eglGetCurrentContext();
+  if (cur != g.ctx) {
+    disable_leak("Unity's EGL context changed (%p -> %p)", g.ctx, cur);
+    return false;
+  }
+  if (!pump_events() || !g.running) return false;
+
+  XrFrameWaitInfo fwi{XR_TYPE_FRAME_WAIT_INFO};
+  XrFrameState fs{XR_TYPE_FRAME_STATE};
+  int64_t t0 = now_ns();
+  XrResult r = g_fn.xrWaitFrame(g.session, &fwi, &fs);
+  f->wait_ns = now_ns() - t0;
+  if (XR_FAILED(r)) {
+    disable("xrWaitFrame: %s", rs(r));
+    return false;
+  }
+  f->predicted_period_ns = fs.predictedDisplayPeriod;
+  f->display_time = fs.predictedDisplayTime;
+  f->should_render = fs.shouldRender == XR_TRUE;
+  XrFrameBeginInfo fbi{XR_TYPE_FRAME_BEGIN_INFO};
+  r = g_fn.xrBeginFrame(g.session, &fbi);  // XR_FRAME_DISCARDED is a success code
+  if (XR_FAILED(r)) {
+    disable("xrBeginFrame: %s", rs(r));
+    return false;
+  }
+  f->open = true;
+  if (!f->should_render) return true;
+
+  XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+  li.viewConfigurationType = kViewConfig;
+  li.displayTime = fs.predictedDisplayTime;
+  li.space = g.space;
+  XrViewState vs{XR_TYPE_VIEW_STATE};
+  uint32_t nv = 0;
+  r = g_fn.xrLocateViews(g.session, &li, &vs, 2, &nv, f->views);
+  char why[256] = "";
+  bool failed = false;
+  if (XR_FAILED(r)) {
+    snprintf(why, sizeof why, "xrLocateViews: %s", rs(r));
+    failed = true;
+  }
+  f->tracked = !failed && nv == 2 && (vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) &&
+               (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT);
+  for (int eye = 0; eye < 2 && f->tracked && !failed; eye++) {
+    if (acquire_image(eye, &f->idx[eye], why, sizeof why)) {
+      f->ready[eye] = true;
+    } else {
+      failed = true;
+    }
+  }
+  if (failed) {
+    // Log the root cause first: if ending the frame fails too, end_frame_locked disables XR with its own reason.
+    LOGE("xr: route A frame failed: %s; ending the frame with no layers", why);
+    end_frame_locked(f, false);  // releases what was waited, ends with 0 layers
+    if (!xr_finished()) disable("%s", why);
+    return false;
+  }
+  return true;
+}
+
+bool split_frame_end(SplitFrame *f, bool submit_layer) {
+  if (!f->open) return false;
+  SplitGuard guard;
+  EGLContext cur = eglGetCurrentContext();
+  if (cur != g.ctx) {
+    f->open = false;
+    disable_leak("Unity's EGL context changed (%p -> %p)", g.ctx, cur);
+    return false;
+  }
+  return end_frame_locked(f, submit_layer);
+}
+
 }  // namespace zomg::xr

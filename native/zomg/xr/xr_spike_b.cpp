@@ -98,12 +98,15 @@ void start_graphics_watchdog() {
                  static_cast<unsigned long long>(c.unity_calls), static_cast<unsigned long long>(c.unity_failed),
                  static_cast<unsigned long long>(c.substituted), kGraphicsCheckSecs,
                  static_cast<unsigned long long>(other),
-                 mode() == Mode::Session ? "; no OpenXR session can be created" : "");
+                 mode() == Mode::RouteA  ? ". Route A: expected once Unity's XR display runs with "
+                                           "skipPresentToMainScreen; see the xr-a: lines"
+                 : mode() != Mode::Probe ? "; no OpenXR session can be created"
+                                         : "");
           } else {
             LOGW("xr: no UnityGfx eglSwapBuffers after %u s (other swaps=%llu) and no eglCreateWindowSurface from "
                  "libunity (pbuffer hook %s); Unity is probably on Vulkan (launch with -e unity -force-gles)%s",
                  kGraphicsCheckSecs, static_cast<unsigned long long>(other), pbuffer_mode_name(),
-                 mode() == Mode::Session ? "; no OpenXR session can be created" : "");
+                 mode() != Mode::Probe ? "; no OpenXR session can be created" : "");
           }
         } else {
           LOGI("xr: graphics check: %llu UnityGfx eglSwapBuffers in the first %u s (GLES)",
@@ -168,7 +171,9 @@ void log_stats(int64_t now) {
        static_cast<double>(s.interval.mean(s.interval_n)), static_cast<double>(s.interval.p95()),
        static_cast<double>(s.period_ms), static_cast<double>(s.work.mean(s.work_n)),
        static_cast<double>(s.work.max),
-       g_mode != Mode::Session ? " [probe mode: no OpenXR]" : (xr_finished() ? " [xr off]" : ""));
+       g_mode == Mode::Probe     ? " [probe mode: no OpenXR]"
+       : g_mode == Mode::RouteA  ? " [route A: OpenXR frames come from Unity's XR display, see xr-a: lines]"
+       : (xr_finished() ? " [xr off]" : ""));
   s.window_start = now;
   s.swaps = s.frames = s.should_render = s.layers = 0;
   s.wait_n = s.interval_n = s.work_n = 0;
@@ -381,23 +386,39 @@ void early_init() {
     g_mode = Mode::Session;
   } else if (v == "probe") {
     g_mode = Mode::Probe;
+  } else if (v == "a") {
+#if ZOMG_XR_A
+    g_mode = Mode::RouteA;
+#else
+    LOGW("xr: debug.zomg.xr=a, but route A is not compiled in (build with ZOMG_XR_A=ON); XR stays off");
+    return;
+#endif
   } else {
-    if (!v.empty() && v != "0") LOGW("xr: unknown debug.zomg.xr='%s'; XR stays off (use 1 or probe)", v.c_str());
+    if (!v.empty() && v != "0") LOGW("xr: unknown debug.zomg.xr='%s'; XR stays off (use 1, a or probe)", v.c_str());
     return;  // off: nothing installed, nothing else logged
   }
   g_orig_swap_on = prop("debug.zomg.xr.origswap") != "0";
-  LOGI("xr: enabled: mode=%s origswap=%d (debug.zomg.xr='%s')", g_mode == Mode::Session ? "session" : "probe",
-       g_orig_swap_on ? 1 : 0, v.c_str());
+  LOGI("xr: enabled: mode=%s origswap=%d (debug.zomg.xr='%s')",
+       g_mode == Mode::Session ? "session" : g_mode == Mode::RouteA ? "route-a" : "probe", g_orig_swap_on ? 1 : 0,
+       v.c_str());
   install_egl_surface_hooks();  // independent of the swap hook; logs its own outcome
-  if (g_mode == Mode::Session && !capture_jni_early()) {
+  if ((g_mode == Mode::Session || g_mode == Mode::RouteA) && !capture_jni_early()) {
     LOGE("xr: disabled: no JavaVM; probes and swap stats only");
     g_mode = Mode::Probe;
   }
+#if ZOMG_XR_A
+  // Route A: the swap hook below only counts (Unity's XR display drives the frames); the provider is armed here.
+  if (g_mode == Mode::RouteA) route_a_early_init();
+#endif
   // libEGL is already loaded (zygote preloads it for HWUI); if not, ShadowHook installs it on load.
   void *stub = shadowhook_hook_sym_name("libEGL.so", "eglSwapBuffers", reinterpret_cast<void *>(&hooked_swap),
                                         &g_orig_swap);
   int e = shadowhook_get_errno();
   if (stub == nullptr && e != SHADOWHOOK_ERRNO_PENDING) {
+    if (g_mode == Mode::RouteA) {  // route A only uses the hook for swap counts
+      LOGW("xr: hooking eglSwapBuffers failed: %s; route A continues without swap stats", shadowhook_to_errmsg(e));
+      return;
+    }
     LOGE("xr: disabled: hooking eglSwapBuffers failed: %s", shadowhook_to_errmsg(e));
     g_mode = Mode::Probe;  // the probes don't need the hook
     return;
@@ -417,12 +438,15 @@ void on_il2cpp_ready() {
          "absent or failed); the route-A probes won't run");
   }
   start_graphics_watchdog();
-  if (g_mode == Mode::Session) start_instance_thread();
+  if (g_mode == Mode::Session || g_mode == Mode::RouteA) start_instance_thread();
 }
 
 void on_menu_update() {
   if (g_mode == Mode::Off) return;
   run_probes_once();
+#if ZOMG_XR_A
+  if (g_mode == Mode::RouteA) route_a_on_menu_update();
+#endif
 }
 
 }  // namespace zomg::xr

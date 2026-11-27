@@ -52,6 +52,18 @@ if(ZOMG_XR AND NOT EXISTS "${ZOMG_OPENXR_INCLUDE}/openxr/openxr.h")
   message(FATAL_ERROR "OpenXR headers not found at '${ZOMG_OPENXR_INCLUDE}'. Run: python3 tools/openxr_loader.py "
                       "(or configure with -DZOMG_XR=OFF)")
 endif()
+# Route A of the spike (zomg/xr/xr_route_a.cpp, runtime gate debug.zomg.xr=a): a Unity XR SDK display provider.
+# Needs the Unity XR SDK headers (Unity Companion License) that tools/unity_xr_headers.py downloads into
+# build/cache/ at a pinned, hash-checked revision; they are never committed. Only meaningful with ZOMG_XR.
+option(ZOMG_XR_A "Build route A of the XR spike (Unity XR SDK display provider)" ON)
+set(ZOMG_UNITY_XR_INCLUDE "" CACHE PATH "Unity XR SDK headers (build/cache/unity-xr-sdk-<rev>/include)")
+if(NOT ZOMG_XR)
+  set(ZOMG_XR_A OFF)
+endif()
+if(ZOMG_XR_A AND NOT EXISTS "${ZOMG_UNITY_XR_INCLUDE}/IUnityXRDisplay.h")
+  message(FATAL_ERROR "Unity XR SDK headers not found at '${ZOMG_UNITY_XR_INCLUDE}'. Run: python3 tools/unity_xr_headers.py "
+                      "(or configure with -DZOMG_XR_A=OFF)")
+endif()
 
 # The mod itself.
 add_library(zomg SHARED
@@ -78,9 +90,14 @@ if(ZOMG_XR)
   # NOT linked. libandroid: ANativeWindow_getWidth/Height for the pbuffer stand-in's size (xr_egl.cpp).
   target_link_libraries(zomg EGL GLESv3 android)
 endif()
+if(ZOMG_XR_A)
+  target_sources(zomg PRIVATE zomg/xr/xr_route_a.cpp)
+  target_include_directories(zomg SYSTEM PRIVATE ${ZOMG_UNITY_XR_INCLUDE})
+  set_source_files_properties(zomg/xr/xr_route_a.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+endif()
 target_compile_options(zomg PRIVATE -Wall -Wextra)
 target_compile_features(zomg PRIVATE cxx_std_20)
-target_compile_definitions(zomg PRIVATE ZOMG_SELFTEST=$<BOOL:${ZOMG_SELFTEST}> ZOMG_DEV_AUTOROUND=$<BOOL:${ZOMG_DEV_AUTOROUND}> ZOMG_XR=$<BOOL:${ZOMG_XR}> ZOMG_LOG_MIN_LEVEL=${ZOMG_LOG_MIN_LEVEL_NUM})
+target_compile_definitions(zomg PRIVATE ZOMG_SELFTEST=$<BOOL:${ZOMG_SELFTEST}> ZOMG_DEV_AUTOROUND=$<BOOL:${ZOMG_DEV_AUTOROUND}> ZOMG_XR=$<BOOL:${ZOMG_XR}> ZOMG_XR_A=$<BOOL:${ZOMG_XR_A}> ZOMG_LOG_MIN_LEVEL=${ZOMG_LOG_MIN_LEVEL_NUM})
 target_include_directories(zomg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/shadowhook/shadowhook/src/main/cpp/include)
 target_link_libraries(zomg shadowhook log)
 target_link_options(zomg PRIVATE ${PAGE_FLAGS})

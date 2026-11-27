@@ -10,6 +10,7 @@
 //    and read-only route-A probes.
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "autoround.h"
@@ -18,6 +19,7 @@
 #include "il2cpp_helpers.h"
 #include "log.h"
 #include "selftest.h"
+#include "self_copy.h"
 #include "shadowhook.h"
 #include "xr/xr.h"
 
@@ -99,6 +101,16 @@ int hooked_il2cpp_init(const char *domain_name) {
 
 __attribute__((constructor)) void zomg_init() {
   zomg::LogConfig cfg = zomg::log_init();
+#if ZOMG_XR
+  // Route A (debug.zomg.xr=a) makes Unity dlopen libzomg as its XR plugin. Normally that returns the copy the
+  // proxy loaded; if Unity ever opens a different file (e.g. the APK's copy while a hot-loaded one runs), the
+  // second copy must stay inert: no second set of hooks. Its UnityPluginLoad forwards to this copy. The first
+  // libzomg.so in the linker's load order is the primary (self_copy.h).
+  if (auto p = zomg::self_copy::find_primary(reinterpret_cast<const void *>(&zomg_init)); p.found && !p.is_self) {
+    LOGE("libzomg: a second copy was loaded into the process (the first is %s); this copy stays inert", p.path);
+    return;
+  }
+#endif
   LOGI("libzomg loaded");
   int err = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, cfg.shadowhook_debug);
   if (err != 0) {

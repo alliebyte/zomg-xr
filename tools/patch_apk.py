@@ -26,6 +26,13 @@ Opt-in --immersive (off by default; without it the output is exactly as describe
                                      Edited by tools/axml.py (own binary-AXML editor); resources.arsc and
                                      every other entry keep their contents unchanged, then the APK is zipaligned.
   Manifest changes need a full install (base + split); --split-only --immersive only adds the loader.
+
+Opt-in --xr-provider (dev, M2.2 prototype A; needs --immersive and a full patch, not --split-only):
+  base.apk
+    assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json  <- NEW file, our own content: declares
+                                     a Unity XR display subsystem "zomg-display" provided by libzomg.so
+                                     (libraryName "zomg"). No existing entry is changed; boot.config is untouched.
+                                     The provider only registers at runtime with debug.zomg.xr=a.
   Self-test of the editor: python3 tools/axml.py --selftest <path to base.apk>
 """
 from __future__ import annotations
@@ -46,6 +53,12 @@ LIB_DIR = "lib/arm64-v8a/"
 SPLIT_NAME = "split_config.arm64_v8a.apk"
 MOD_LIBS = {"libmain.so": "libmain.so", "libzomg.so": "libzomg.so", "libshadowhook.so": "libshadowhook.so",
             "libshadowhook_nothing.so": "libshadowhook_nothing.so"}
+# --xr-provider: Unity's subsystem discovery reads assets/bin/Data/UnitySubsystems/<plugin>/UnitySubsystemsManifest.json.
+# "name" and the display "id" must match native/zomg/xr/xr_route_a.cpp (kPluginName, kDisplayId); "libraryName"
+# is the plugin library Unity loads (lib<name>.so), which is the mod itself.
+XR_PROVIDER_ENTRY = "assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json"
+XR_PROVIDER_MANIFEST = (b'{\n    "name": "ZomgXR",\n    "version": "0.1.0",\n    "libraryName": "zomg",\n'
+                        b'    "displays": [\n        {\n            "id": "zomg-display"\n        }\n    ]\n}\n')
 
 
 def build_tools() -> Path:
@@ -124,14 +137,23 @@ def edit_base_manifest(src: Path) -> tuple[bytes, list[str]]:
     return doc.serialize(), notes
 
 
-def write_base_with_manifest(src: Path, dst: Path, manifest: bytes) -> None:
-    """Copy base.apk with only AndroidManifest.xml replaced."""
+def write_base_with_manifest(src: Path, dst: Path, manifest: bytes, new_entries: dict[str, bytes] | None = None) -> None:
+    """Copy base.apk with only AndroidManifest.xml replaced, then append `new_entries` (new files only)."""
     with zipfile.ZipFile(src) as zin, zipfile.ZipFile(dst, "w") as zout:
+        names = set(zin.namelist())
+        for name in new_entries or {}:
+            if name in names:
+                sys.exit(f"{src} already contains {name}; use the original APK")
         for info in zin.infolist():
             if info.filename.startswith("META-INF/") and info.filename.split(".")[-1] in ("SF", "RSA", "EC", "DSA", "MF"):
                 continue
             data = manifest if info.filename == "AndroidManifest.xml" else zin.read(info)
             zout.writestr(info, data, compress_type=info.compress_type)
+        for name, data in (new_entries or {}).items():
+            # Stored, like the game's own JSON files under assets/bin/Data/; fixed timestamp for reproducible output.
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.external_attr = 0o644 << 16
+            zout.writestr(info, data, compress_type=zipfile.ZIP_STORED)
 
 
 def sign(tools: Path, unsigned: Path, out: Path, ks: Path, pw_file: Path, align: bool) -> None:
@@ -158,6 +180,10 @@ def main() -> None:
                     help="opt-in: make the app launch as an immersive VR (OpenXR) app on Quest 3: edit the base "
                          "manifest and add the pinned, SHA-256-checked Khronos OpenXR loader to the split "
                          "(downloaded once into build/cache/). Manifest changes need a full install")
+    ap.add_argument("--xr-provider", action="store_true",
+                    help="dev, opt-in (needs --immersive, full patch): add our own "
+                         "assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json to base.apk so Unity "
+                         "can discover the route-A XR display provider in libzomg (active only with debug.zomg.xr=a)")
     ap.add_argument("--cache", type=Path, default=ROOT / "build/cache", help="download cache for --immersive")
     ap.add_argument("--keys", type=Path, default=ROOT / "keys")
     args = ap.parse_args()
@@ -171,6 +197,10 @@ def main() -> None:
 
     if args.split_only and not (args.keys / "zomg-user.keystore").exists():
         sys.exit("no existing signing key; run a full patch first")
+    if args.xr_provider and not args.immersive:
+        sys.exit("--xr-provider needs --immersive (route A runs as an immersive OpenXR app)")
+    if args.xr_provider and args.split_only:
+        sys.exit("--xr-provider adds a file to base.apk; run a full patch (without --split-only)")
 
     extra_libs: dict[str, Path] = {}
     if args.immersive:
@@ -197,7 +227,8 @@ def main() -> None:
         if not args.split_only:
             results["base.apk"] = work / "signed-base.apk"
             if manifest is not None:
-                write_base_with_manifest(args.apk_dir / "base.apk", work / "base.apk", manifest[0])
+                new_entries = {XR_PROVIDER_ENTRY: XR_PROVIDER_MANIFEST} if args.xr_provider else None
+                write_base_with_manifest(args.apk_dir / "base.apk", work / "base.apk", manifest[0], new_entries)
                 sign(tools, work / "base.apk", results["base.apk"], ks, pw_file, align=True)
             else:
                 sign(tools, args.apk_dir / "base.apk", results["base.apk"], ks, pw_file, align=False)
@@ -210,6 +241,8 @@ def main() -> None:
                 shutil.copyfile(idsig, args.out / (name + ".idsig"))
     for note in manifest[1] if manifest else []:
         print(f"manifest: {note}")
+    if args.xr_provider:
+        print(f"xr-provider: added {XR_PROVIDER_ENTRY} (route A; enable with debug.zomg.xr=a)")
     if args.split_only and args.immersive:
         print("note: --split-only --immersive added only the OpenXR loader; the manifest changes need a full "
               "install (run without --split-only, then install base.apk and the split together)")

@@ -7,6 +7,11 @@
 //   '1'     everything in 'probe', plus our own OpenXR instance and session (prototype B): each frame
 //           Unity's render thread swaps, we run one OpenXR frame on that thread and clear the left eye
 //           red and the right eye blue, with a white square at a world point 1 m ahead of the start pose.
+//   'a'     prototype A (only with ZOMG_XR_A): everything in 'probe' (the swap hook only counts), plus our
+//           OpenXR instance, and a Unity XR SDK display provider (xr_route_a.cpp) that Unity's own
+//           XRDisplaySubsystem drives: URP renders each eye into our swapchain images. Needs the APK patched
+//           with --immersive --xr-provider (adds our UnitySubsystemsManifest.json) and -e unity -force-gles.
+//           Optional debug.zomg.xr.a.skippresent=0 keeps Unity presenting to the hidden window (default 1).
 // Optional: debug.zomg.xr.origswap=0 skips the game's own eglSwapBuffers (experiment: does the hidden
 // window's swap throttle the frame loop?). Default 1.
 // Optional: debug.zomg.xr.pbuffer=auto|on|off (default auto; probe and session modes). When libunity's
@@ -14,7 +19,8 @@
 // debug.zomg.xr.pbuffer.size=WxH, default 1920x1080) and its swaps on it become no-ops. See xr_egl.cpp.
 // Any failure logs "xr: disabled: <reason>"; the game keeps running with the plain original swap.
 //
-// Compile gate: CMake option ZOMG_XR (default ON). OFF builds get the empty stubs below.
+// Compile gate: CMake option ZOMG_XR (default ON). OFF builds get the empty stubs below. Route A also needs
+// ZOMG_XR_A (default ON) and the Unity XR SDK headers from tools/unity_xr_headers.py.
 #pragma once
 
 #ifndef ZOMG_XR
