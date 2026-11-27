@@ -32,6 +32,7 @@
 #include "il2cpp_helpers.h"
 #include "log.h"
 #include "selftest.h"
+#include "xr/xr.h"
 
 namespace zomg::autoround {
 namespace {
@@ -70,6 +71,7 @@ enum class State { Off, WaitTitle, WaitMenu, Loaded, Running, Done, GaveUp };
 
 struct Config {
   bool on = false;
+  bool menu_only = false;  // debug.zomg.autoround=menu: title -> main menu, then stop (no match)
   std::string map = "Tutorial";
   std::string difficulty;  // empty: read DifficultyType::Easy, fallback "Easy"
 };
@@ -617,6 +619,7 @@ void check_after_click_deadline(int64_t now) {
 ZOMG_HOOK(AutoMenuUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
   orig(self, mi);
   on_menu_update();
+  zomg::xr::on_menu_update();  // XR route-A probes, once; no-op unless debug.zomg.xr is set
 }
 
 ZOMG_HOOK(AutoInGameUpdate, void, (Il2CppObject * self, const MethodInfo *mi)) {
@@ -781,6 +784,11 @@ void on_menu_update() {
   int64_t now = now_ms();
   if (g.menu_first_ms == 0) {
     g.menu_first_ms = now;
+    if (g.cfg.menu_only) {
+      g.state = State::Done;  // driver never acts again; the hook keeps forwarding to xr::on_menu_update()
+      LOGI("autoround: menu mode: reached main menu; stopping");
+      return;
+    }
     LOGI("autoround: MainMenu is live; starting in %lld ms", static_cast<long long>(kMenuDelayMs));
     return;
   }
@@ -813,18 +821,22 @@ void on_round_end(Il2CppObject *sim, int round, int highest) {
 }
 
 void install_hooks() {
-  if (get_prop("debug.zomg.autoround") != "1") return;  // gate off: nothing installed, nothing logged
+  std::string mode = get_prop("debug.zomg.autoround");
+  if (mode != "1" && mode != "menu") return;  // gate off: nothing installed, nothing logged
   g.cfg.on = true;
+  g.cfg.menu_only = mode == "menu";
   std::string map = get_prop("debug.zomg.autoround.map");
   if (!map.empty()) g.cfg.map = map;
   g.cfg.difficulty = get_prop("debug.zomg.autoround.difficulty");
-  LOGI("autoround: enabled (map='%s' difficulty='%s' mode=Standard)", g.cfg.map.c_str(),
+  if (g.cfg.menu_only) LOGI("autoround: enabled in menu mode (title -> main menu only; no match will be started)");
+  else LOGI("autoround: enabled (map='%s' difficulty='%s' mode=Standard)", g.cfg.map.c_str(),
        g.cfg.difficulty.empty() ? "(game default Easy)" : g.cfg.difficulty.c_str());
   g.state = State::WaitTitle;
 
   const char *menu_ns = "Assets.Scripts.Unity.UI_New.Main";
   // The self-test's MainMenu::Update hook calls on_menu_update(); install ours only without it.
   bool menu_ok = ZOMG_SELFTEST ? true : hk::install<AutoMenuUpdate>({menu_ns, "MainMenu", "Update", 0});
+  if (!ZOMG_SELFTEST) zomg::xr::note_menu_hook(menu_ok);  // our hook also runs the XR probes
   bool match_ok = hk::install<AutoInGameUpdate>({kNsInGame, "InGame", "Update", 0});
   if (!menu_ok || !match_ok) {
     LOGE("autoround: driver hooks not installed (menu=%d match=%d); driver disabled", menu_ok ? 1 : 0,
