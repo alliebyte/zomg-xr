@@ -231,13 +231,17 @@ void route_a_trace_create_threw();
 // From route_a_early_init (Java main thread): reads the props.
 void route_a_diag_early_init();
 // From on_il2cpp_ready (inside the il2cpp_init hook, before the game runs managed code): installs the
-// XRLayout.AddCamera/AddPass hooks if the gate is on and the IL2CPP API resolved. Logs and continues on failure.
+// XRLayout.AddCamera/AddPass hooks and the Camera.set_targetTexture/_Injected hooks if the diag gate or
+// debug.zomg.xr.a.notarget=1 is on and the IL2CPP API resolved. Logs and continues on failure.
 void route_a_diag_install_hooks();
 // Game thread, from the MainMenu::Update hook: QualitySettings.activeColorSpace, read once (cached).
 // -1 unknown (getter missing or failed), 0 gamma, 1 linear.
 int route_a_color_space();
 // Game thread, Running phase: after step 3 OK, every 5 s for 30 s, logs Camera.allCameras, their URP data and
-// the XRSystem state, and arms a bounded capture of URP's next XRLayout.AddCamera/AddPass calls.
+// the XRSystem state, and arms a bounded capture of URP's next XRLayout.AddCamera/AddPass calls; logs the scene
+// probe (CommonBackgroundScreen, Screen, Stereoscope) at the start and end of that window. With notarget=1 it also
+// drives that experiment: arm and one-shot null at step 3 OK, re-check every 5 s, restore once step3_ok turns
+// false (route A failed).
 void route_a_diag_tick(int64_t now_ns, bool step3_ok);
 #endif
 

@@ -163,3 +163,7 @@ File VAs in `libunity.so`, found by string xrefs (M/H). These are version-specif
   - `XRSystem.displayActive` (`s_Display.running`).
   - Otherwise it uses `emptyPass`.
 - **Probes:** `XRLayout.AddCamera/AddPass` survive as managed code, and route A hooks them (`debug.zomg.xr.a.diag`, default 1). `UnityEngine.XR.XRSettings` is stripped entirely. Avoid `CameraExtensions.GetUniversalAdditionalCameraData` in probes: it adds the component when it's missing.
+- **The game camera renders into an RT (A1i/A1j, H).** The only camera, `'Camera'`, has `targetTexture` set to a 4128x2208 RT, so URP's XR gate sends every pass to `emptyPass`.
+  - Leading suspect (M, name-based): `Assets.Scripts.Unity.UI_New.CommonBackgroundScreen`, with `SetCamera`/`_SetCamera`, `ScreenResized(int,int,bool)`, `CreateRenderTarget`, `mainRTT`, `mainRawImg` (RawImage) and `TakeSnapshotWithBlurCB`. Its RT is probably `Screen`-sized, and the RawImage probably puts it on screen.
+  - Single managed funnel: `Camera::set_targetTexture_Injected(IntPtr, IntPtr)`.
+  - Not the main camera: `Stereoscope` (Vision Pro) and the `RendererToUI` previews.

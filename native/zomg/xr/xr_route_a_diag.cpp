@@ -11,9 +11,25 @@
 //    CreateDefaultLayout (one AddPass per display pass) if XRSystem.displayActive, else AddPass(camera, emptyPass).
 //    The hooks only forward while the 30 s window is closed; inside it they count every call and log at most 6
 //    AddCamera and 8 AddPass calls after each probe.
+//  - Camera.targetTexture probe (A1k): hooks on Camera.set_targetTexture(RenderTexture) and on the icall stub it
+//    calls, Camera.set_targetTexture_Injected(IntPtr self, IntPtr value) (whichever IL2CPP kept as a real call). From
+//    il2cpp_init on, the first 16 assignments log the camera, the RT, whether they are CommonBackgroundScreen's
+//    _camera/mainRTT/blurRTT, and the caller (IL2CPP's managed frame walk, plus the first native return addresses
+//    outside libzomg as library+offset). At step 3 OK and at the end of the window, one "scene" probe logs
+//    CommonBackgroundScreen.instance, its _camera, mainRTT, blurRTT and mainRawImg (enabled, texture, Canvas
+//    renderMode), Screen.width/height and Stereoscope.Exists.
+//  - notarget experiment (A1l, debug.zomg.xr.a.notarget=1, default 0, independent of the diag gate): from step 3 OK
+//    while route A's display runs, the main camera (CommonBackgroundScreen._camera; else the only Game camera URP's
+//    XRLayout.AddCamera sees) renders with no targetTexture, so URP's XR rule can pass. The two hooks substitute null
+//    for any non-null RT assigned to that camera only (matched by native pointer, UnityEngine.Object.m_CachedPtr);
+//    a one-shot set_targetTexture(null) clears the target already assigned; every 5 s a re-check nulls it again if
+//    it came back (at most 8 times). If route A fails, the hooks stop substituting and the target is restored from
+//    CommonBackgroundScreen.mainRTT. Every lookup miss logs and the experiment does nothing.
 // Managed code runs only on Unity's main thread (MainMenu::Update, and URP's render loop, which calls the hooked
 // methods there). Every lookup is cached once; every miss logs once and that item is skipped.
+#include <dlfcn.h>
 #include <sys/system_properties.h>
+#include <unwind.h>
 
 #include <atomic>
 #include <cinttypes>
@@ -139,12 +155,21 @@ struct Api {
   std::optional<size_t> rtd_w, rtd_h, rtd_fmt, rtd_msaa;  // RenderTextureDescriptor (boxed offsets)
   std::optional<size_t> layout_passes;  // XRLayout.m_ActivePasses: List<(Camera, XRPass)>, read directly so the
                                         // AddCamera line is right even if IL2CPP inlined AddPass into it
+  // targetTexture probe and notarget experiment
+  std::optional<size_t> cached_ptr;  // UnityEngine.Object.m_CachedPtr: the native object, what the _Injected icall gets
+  const MethodInfo *set_target = nullptr, *active_enabled = nullptr, *screen_w = nullptr, *screen_h = nullptr,
+                   *stereo_exists = nullptr, *raw_texture = nullptr, *graphic_canvas = nullptr,
+                   *canvas_root = nullptr, *canvas_mode = nullptr, *canvas_world_cam = nullptr;
+  Il2CppClass *cbs = nullptr;  // Assets.Scripts.Unity.UI_New.CommonBackgroundScreen
+  FieldInfo *cbs_instance = nullptr;
+  std::optional<size_t> cbs_camera, cbs_main_rtt, cbs_blur_rtt, cbs_main_raw;
 };
 Api api;
 
 constexpr const char *kUE = "UnityEngine";
 constexpr const char *kURP = "UnityEngine.Rendering.Universal";
 constexpr const char *kXR = "UnityEngine.Experimental.Rendering";
+constexpr const char *kGameUI = "Assets.Scripts.Unity.UI_New";
 
 void resolve_api() {
   if (api.done) return;
@@ -195,6 +220,25 @@ void resolve_api() {
   api.rtd_fmt = field_off(kUE, "RenderTextureDescriptor", "_graphicsFormat");
   api.rtd_msaa = field_off(kUE, "RenderTextureDescriptor", "<msaaSamples>k__BackingField");
   api.layout_passes = field_off(kXR, "XRLayout", "m_ActivePasses");
+  api.cached_ptr = field_off(kUE, "Object", "m_CachedPtr");
+  api.set_target = getter(kUE, "Camera", "set_targetTexture", 1, "System.Void");
+  api.active_enabled = getter(kUE, "Behaviour", "get_isActiveAndEnabled", 0, "System.Boolean");
+  api.screen_w = getter(kUE, "Screen", "get_width", 0, "System.Int32");
+  api.screen_h = getter(kUE, "Screen", "get_height", 0, "System.Int32");
+  api.raw_texture = getter("UnityEngine.UI", "RawImage", "get_texture", 0, "UnityEngine.Texture");
+  api.graphic_canvas = getter("UnityEngine.UI", "Graphic", "get_canvas", 0, "UnityEngine.Canvas");
+  api.canvas_root = getter(kUE, "Canvas", "get_rootCanvas", 0, "UnityEngine.Canvas");
+  api.canvas_mode = getter(kUE, "Canvas", "get_renderMode", 0, "UnityEngine.RenderMode");
+  api.canvas_world_cam = getter(kUE, "Canvas", "get_worldCamera", 0, "UnityEngine.Camera");
+  api.stereo_exists = getter(kGameUI, "Stereoscope", "get_Exists", 0, "System.Boolean");
+  api.cbs = il::find_class(kGameUI, "CommonBackgroundScreen");
+  if (api.cbs == nullptr) LOGW("xr-a: diag: %s.CommonBackgroundScreen not found; its items are skipped", kGameUI);
+  api.cbs_instance = api.cbs ? il::find_field(api.cbs, "instance") : nullptr;
+  if (api.cbs && api.cbs_instance == nullptr) LOGW("xr-a: diag: CommonBackgroundScreen.instance not found");
+  api.cbs_camera = field_off(kGameUI, "CommonBackgroundScreen", "_camera");
+  api.cbs_main_rtt = field_off(kGameUI, "CommonBackgroundScreen", "mainRTT");
+  api.cbs_blur_rtt = field_off(kGameUI, "CommonBackgroundScreen", "blurRTT");
+  api.cbs_main_raw = field_off(kGameUI, "CommonBackgroundScreen", "mainRawImg");
 }
 
 const char *cam_type_name(int t) {
@@ -348,6 +392,8 @@ struct Probe {
 Probe pr;
 
 // ---- XRLayout hooks (Unity main thread, inside URP's render loop).
+void maybe_collect_candidate(Il2CppObject *camera);  // notarget (below)
+
 bool supported_by_urp_rule(Il2CppObject *cam, bool enable_xr) {
   int32_t type = -1;
   get_val(api.cam_type, cam, &type);
@@ -356,6 +402,7 @@ bool supported_by_urp_rule(Il2CppObject *cam, bool enable_xr) {
 }
 
 ZOMG_HOOK(DiagXRLayoutAddCamera, void, (Il2CppObject * self, Il2CppObject *camera, bool enable_xr, const MethodInfo *mi)) {
+  maybe_collect_candidate(camera);
   if (!g_window.load(std::memory_order_relaxed) || camera == nullptr) {
     orig(self, camera, enable_xr, mi);
     return;
@@ -435,16 +482,519 @@ ZOMG_HOOK(DiagXRLayoutAddPass, void, (Il2CppObject * self, Il2CppObject *camera,
   orig(self, camera, pass, mi);
 }
 
+// ---- Camera.targetTexture probe and the notarget experiment (game thread: Unity's main thread).
+constexpr int kCapTargetCalls = 16;  // probe lines (diag gate)
+constexpr int kCapSubstLog = 32;     // substitution lines (notarget)
+constexpr int kMaxRenull = 8;        // re-check re-nulls before giving up
+constexpr int kMaxCandidates = 4;
+constexpr int64_t kRecheckEveryNs = 5'000'000'000LL;
+
+bool g_notarget = false;  // debug.zomg.xr.a.notarget=1; set once in route_a_diag_early_init
+bool g_target_hooks_ok = false;
+std::atomic<bool> g_nt_armed{false};      // hooks substitute null for the main camera's RT
+std::atomic<intptr_t> g_main_native{0};   // m_CachedPtr of the main camera; 0 = unknown
+std::atomic<bool> g_main_pending{false};  // armed without CBS._camera: AddCamera collects Game cameras
+std::atomic<int> g_target_calls{0}, g_subst_logged{0};
+std::atomic<uint64_t> g_n_set_managed{0}, g_n_set_direct{0}, g_n_subst{0};
+thread_local int t_in_managed_setter = 0;  // > 0 while our Camera.set_targetTexture hook runs the original
+
+intptr_t cached_ptr(Il2CppObject *o) {
+  return o != nullptr && api.cached_ptr ? il::read_field<intptr_t>(o, *api.cached_ptr) : 0;
+}
+
+bool class_inited(Il2CppClass *k) {
+  return k != nullptr && il::api::il2cpp_class_is_inited != nullptr && il::api::il2cpp_class_is_inited(k);
+}
+
+struct Cbs {
+  Il2CppObject *inst = nullptr, *cam = nullptr, *main_rtt = nullptr, *blur_rtt = nullptr, *main_raw = nullptr;
+};
+// CommonBackgroundScreen.instance and its fields. Never runs its static constructor; all null if not there yet.
+Cbs read_cbs() {
+  Cbs c;
+  if (!class_inited(api.cbs) || api.cbs_instance == nullptr) return c;
+  auto v = il::static_get<Il2CppObject *>(api.cbs_instance, il::ClassInit::IfInited);
+  c.inst = v ? *v : nullptr;
+  if (c.inst == nullptr) return c;
+  if (api.cbs_camera) c.cam = il::read_field<Il2CppObject *>(c.inst, *api.cbs_camera);
+  if (api.cbs_main_rtt) c.main_rtt = il::read_field<Il2CppObject *>(c.inst, *api.cbs_main_rtt);
+  if (api.cbs_blur_rtt) c.blur_rtt = il::read_field<Il2CppObject *>(c.inst, *api.cbs_blur_rtt);
+  if (api.cbs_main_raw) c.main_raw = il::read_field<Il2CppObject *>(c.inst, *api.cbs_main_raw);
+  return c;
+}
+
+// " = CBS.mainRTT" etc. for a native RT pointer, "" if none matches.
+const char *rt_tag(const Cbs &c, intptr_t native) {
+  if (native == 0) return "";
+  if (c.main_rtt && cached_ptr(c.main_rtt) == native) return " = CBS.mainRTT";
+  if (c.blur_rtt && cached_ptr(c.blur_rtt) == native) return " = CBS.blurRTT";
+  return "";
+}
+
+// The enabled camera whose native object is `native` (Camera.allCameras), or nullptr.
+Il2CppObject *camera_by_native(intptr_t native, bool *in_all) {
+  if (in_all) *in_all = false;
+  if (native == 0) return nullptr;
+  Il2CppObject *arr = get_obj(api.all_cameras, nullptr);
+  if (arr == nullptr) return nullptr;
+  const uint64_t n = il::read_field<uint64_t>(arr, kArrayMaxLength);
+  for (uint64_t i = 0; i < n && i < 64; i++) {
+    auto *cam = il::read_field<Il2CppObject *>(arr, kArrayData + 8 * i);
+    if (cam != nullptr && cached_ptr(cam) == native) {
+      if (in_all) *in_all = true;
+      return cam;
+    }
+  }
+  return nullptr;
+}
+
+// Caller identity. IL2CPP's frame walk (managed frames only, mapped from native return addresses) gives names;
+// the native unwind gives the first return addresses outside libzomg as library+offset (no bytes).
+using Il2CppFrameWalkFn = void (*)(const void *frame_info, void *user);  // frame_info: Il2CppStackFrameInfo*
+using WalkFn = void (*)(Il2CppFrameWalkFn, void *);
+using MethodClassFn = Il2CppClass *(*)(const MethodInfo *);
+struct WalkApi {
+  bool done = false;
+  WalkFn walk = nullptr;
+  MethodClassFn method_class = nullptr;
+};
+WalkApi wapi;
+void resolve_walk() {
+  if (wapi.done) return;
+  wapi.done = true;
+  void *h = dlopen("libil2cpp.so", RTLD_NOW | RTLD_NOLOAD);
+  if (h != nullptr) {
+    wapi.walk = reinterpret_cast<WalkFn>(dlsym(h, "il2cpp_current_thread_walk_frame_stack"));
+    wapi.method_class = reinterpret_cast<MethodClassFn>(dlsym(h, "il2cpp_method_get_class"));
+  }
+  LOGI("xr-a: diag: caller identity: il2cpp_current_thread_walk_frame_stack %s, il2cpp_method_get_class %s",
+       wapi.walk ? "exported" : "MISSING (native return addresses only)", wapi.method_class ? "exported" : "MISSING");
+}
+
+constexpr int kWalkMax = 48;
+struct WalkCtx {
+  const MethodInfo *m[kWalkMax];
+  int n = 0, total = 0;
+};
+void walk_cb(const void *info, void *user) {
+  auto *c = static_cast<WalkCtx *>(user);
+  c->total++;
+  // Il2CppStackFrameInfo starts with `const MethodInfo *method` in every IL2CPP version; nothing else is read.
+  if (info != nullptr && c->n < kWalkMax) c->m[c->n++] = *static_cast<const MethodInfo *const *>(info);
+}
+std::string method_label(const MethodInfo *m) {
+  if (m == nullptr) return "?";
+  const char *mn = il::api::il2cpp_method_get_name(m);
+  Il2CppClass *k = wapi.method_class ? wapi.method_class(m) : nullptr;
+  const char *kn = k && il::api::il2cpp_class_get_name ? il::api::il2cpp_class_get_name(k) : nullptr;
+  std::string s = kn ? kn : "?";
+  s += "::";
+  s += mn ? mn : "?";
+  return s;
+}
+std::string managed_callers() {
+  resolve_walk();
+  if (wapi.walk == nullptr) return "n/a";
+  WalkCtx c;
+  wapi.walk(&walk_cb, &c);
+  if (c.n == 0) return "no managed frames";
+  // Order as IL2CPP reports it (expected innermost first). Long stacks: the first 6 and the last 3.
+  std::string s;
+  char b[32];
+  snprintf(b, sizeof b, "[%d] ", c.total);
+  s = b;
+  for (int i = 0; i < c.n; i++) {
+    if (c.n > 9 && i == 6) {
+      s += " < ...";
+      i = c.n - 3;
+    }
+    if (i > 0) s += " < ";
+    s += method_label(c.m[i]);
+  }
+  return s;
+}
+
+struct UwCtx {
+  uintptr_t pc[16];
+  int n = 0;
+};
+_Unwind_Reason_Code uw_cb(_Unwind_Context *ctx, void *user) {
+  auto *u = static_cast<UwCtx *>(user);
+  const uintptr_t pc = _Unwind_GetIP(ctx);
+  if (pc == 0) return _URC_END_OF_STACK;
+  u->pc[u->n++] = pc;
+  return u->n >= 16 ? _URC_END_OF_STACK : _URC_NO_REASON;
+}
+std::string native_callers() {
+  UwCtx u;
+  _Unwind_Backtrace(&uw_cb, &u);
+  Dl_info self{};
+  if (dladdr(reinterpret_cast<const void *>(&native_callers), &self) == 0) self.dli_fbase = nullptr;
+  std::string s;
+  int shown = 0;
+  for (int i = 0; i < u.n && shown < 3; i++) {
+    Dl_info di{};
+    if (dladdr(reinterpret_cast<const void *>(u.pc[i]), &di) == 0) continue;
+    if (di.dli_fbase == self.dli_fbase) continue;  // our hook frames
+    const char *slash = di.dli_fname ? std::strrchr(di.dli_fname, '/') : nullptr;
+    char b[96];
+    snprintf(b, sizeof b, "%s%s+0x%" PRIxPTR, shown ? " < " : "", slash ? slash + 1 : di.dli_fname ? di.dli_fname : "?",
+             u.pc[i] - reinterpret_cast<uintptr_t>(di.dli_fbase));
+    s += b;
+    shown++;
+  }
+  return shown ? s : "none";
+}
+
+bool is_main_native(intptr_t cam_native) {
+  const intptr_t m = g_main_native.load(std::memory_order_relaxed);
+  return m != 0 && cam_native == m;
+}
+
+void log_subst(const char *via, intptr_t cam_native, intptr_t rt_native, const std::string &cam_name,
+               const std::string &rt_desc) {
+  const uint64_t n = g_n_subst.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (g_subst_logged.fetch_add(1, std::memory_order_relaxed) >= kCapSubstLog) return;
+  const Cbs c = read_cbs();
+  LOGI("xr-a: diag: notarget: substitution #%" PRIu64 " via %s: camera '%s' (native %p) was given %s (native %p%s); "
+       "passed null instead",
+       n, via, cam_name.c_str(), reinterpret_cast<void *>(cam_native), rt_desc.c_str(),
+       reinterpret_cast<void *>(rt_native), rt_tag(c, rt_native));
+}
+
+struct SetterDepth {
+  SetterDepth() { t_in_managed_setter++; }
+  ~SetterDepth() { t_in_managed_setter--; }  // also on a managed exception unwinding through the hook
+};
+
+// Camera.set_targetTexture(RenderTexture): managed objects, so names and sizes are cheap here.
+ZOMG_HOOK(DiagCamSetTarget, void, (Il2CppObject * self, Il2CppObject *value, const MethodInfo *mi)) {
+  g_n_set_managed.fetch_add(1, std::memory_order_relaxed);
+  const intptr_t cam_native = cached_ptr(self);
+  Il2CppObject *pass = value;
+  const bool subst = value != nullptr && self != nullptr && g_nt_armed.load(std::memory_order_relaxed) &&
+                     is_main_native(cam_native);
+  const bool probe = g_diag_on && g_target_calls.load(std::memory_order_relaxed) < kCapTargetCalls;
+  if (probe || subst) resolve_api();
+  if (probe) {
+    const int i = g_target_calls.fetch_add(1, std::memory_order_relaxed);
+    if (i < kCapTargetCalls) {
+      const Cbs c = read_cbs();
+      const intptr_t rt_native = cached_ptr(value);
+      LOGI("xr-a: diag: targetTexture call #%d via Camera.set_targetTexture: camera '%s' (native %p%s) <- %s "
+           "(native %p%s)%s | managed callers: %s | native callers: %s",
+           i + 1, self ? get_name(api.obj_name, self).c_str() : "null", reinterpret_cast<void *>(cam_native),
+           c.cam && c.cam == self ? " = CBS._camera" : "", describe_target(value).c_str(),
+           reinterpret_cast<void *>(rt_native), rt_tag(c, rt_native), subst ? " [notarget: substituted null]" : "",
+           managed_callers().c_str(), native_callers().c_str());
+    }
+  }
+  if (subst) {
+    log_subst("Camera.set_targetTexture", cam_native, cached_ptr(value), get_name(api.obj_name, self),
+              describe_target(value));
+    pass = nullptr;
+  }
+  SetterDepth depth;
+  orig(self, pass, mi);
+}
+
+// Camera.set_targetTexture_Injected(IntPtr self, IntPtr value): the icall stub every managed assignment ends in.
+// Inside our set_targetTexture hook it only counts; it acts on direct calls (or if IL2CPP inlined the setter).
+ZOMG_STATIC_HOOK(DiagCamSetTargetInjected, void, (intptr_t self, intptr_t value, const MethodInfo *mi)) {
+  if (t_in_managed_setter > 0) {
+    orig(self, value, mi);
+    return;
+  }
+  g_n_set_direct.fetch_add(1, std::memory_order_relaxed);
+  intptr_t pass = value;
+  const bool subst = value != 0 && g_nt_armed.load(std::memory_order_relaxed) && is_main_native(self);
+  const bool probe = g_diag_on && g_target_calls.load(std::memory_order_relaxed) < kCapTargetCalls;
+  if (probe || subst) resolve_api();
+  bool in_all = false;
+  Il2CppObject *cam = (probe || subst) ? camera_by_native(self, &in_all) : nullptr;
+  const std::string cam_name = cam ? get_name(api.obj_name, cam) : "? (not an enabled camera)";
+  if (probe) {
+    const int i = g_target_calls.fetch_add(1, std::memory_order_relaxed);
+    if (i < kCapTargetCalls) {
+      const Cbs c = read_cbs();
+      LOGI("xr-a: diag: targetTexture call #%d via set_targetTexture_Injected (direct icall): camera '%s' (native %p%s) "
+           "<- native RT %p%s%s | managed callers: %s | native callers: %s",
+           i + 1, cam_name.c_str(), reinterpret_cast<void *>(self),
+           c.cam && cached_ptr(c.cam) == self ? " = CBS._camera" : "", reinterpret_cast<void *>(value),
+           rt_tag(c, value), subst ? " [notarget: substituted null]" : "", managed_callers().c_str(),
+           native_callers().c_str());
+    }
+  }
+  if (subst) {
+    log_subst("set_targetTexture_Injected", self, value, cam_name, "a native RT");
+    pass = 0;
+  }
+  orig(self, pass, mi);
+}
+
+// ---- Scene probe: who owns the RT and how it reaches the screen.
+const char *render_mode_name(int m) {
+  switch (m) {
+    case 0: return "ScreenSpaceOverlay";
+    case 1: return "ScreenSpaceCamera";
+    case 2: return "WorldSpace";
+    default: return "?";
+  }
+}
+int get_bool(const MethodInfo *m, void *obj) {
+  bool b = false;
+  return obj != nullptr && get_val(m, obj, &b) ? (b ? 1 : 0) : -1;
+}
+
+// A static getter may be invoked only if its class is already initialised: runtime_invoke would
+// otherwise run the class's static constructor at a time we chose (review must-fix).
+bool static_owner_inited(const MethodInfo *m) {
+  resolve_walk();
+  return m != nullptr && wapi.method_class != nullptr && class_inited(wapi.method_class(m));
+}
+
+void log_scene(const char *when) {
+  int32_t sw = -1, sh = -1;
+  if (static_owner_inited(api.screen_w)) get_val(api.screen_w, nullptr, &sw);
+  if (static_owner_inited(api.screen_h)) get_val(api.screen_h, nullptr, &sh);
+  int stereo = -1;  // -1: n/a (getter missing or Stereoscope class not initialised)
+  if (static_owner_inited(api.stereo_exists)) {
+    if (bool b = false; get_val(api.stereo_exists, nullptr, &b)) stereo = b ? 1 : 0;
+  }
+  LOGI("xr-a: diag: scene (%s): Screen %dx%d | Stereoscope.Exists=%d", when, sw, sh, stereo);
+  if (api.cbs == nullptr) return;
+  if (!class_inited(api.cbs)) {
+    LOGI("xr-a: diag: scene (%s): CommonBackgroundScreen class not initialised (no instance yet)", when);
+    return;
+  }
+  const Cbs c = read_cbs();
+  bool in_all = false;
+  camera_by_native(cached_ptr(c.cam), &in_all);
+  LOGI("xr-a: diag: scene (%s): CommonBackgroundScreen.instance=%p _camera=%p '%s' (native %p, enabled=%d, in "
+       "Camera.allCameras=%d, targetTexture=%s) | mainRTT=%p %s (native %p) | blurRTT=%p %s",
+       when, static_cast<void *>(c.inst), static_cast<void *>(c.cam), c.cam ? get_name(api.obj_name, c.cam).c_str() : "-",
+       reinterpret_cast<void *>(cached_ptr(c.cam)), get_bool(api.enabled, c.cam), in_all ? 1 : 0,
+       c.cam ? describe_target(get_obj(api.target_tex, c.cam)).c_str() : "-", static_cast<void *>(c.main_rtt),
+       describe_target(c.main_rtt).c_str(), reinterpret_cast<void *>(cached_ptr(c.main_rtt)),
+       static_cast<void *>(c.blur_rtt), describe_target(c.blur_rtt).c_str());
+  if (c.main_raw == nullptr) {
+    LOGI("xr-a: diag: scene (%s): mainRawImg=null", when);
+    return;
+  }
+  Il2CppObject *tex = get_obj(api.raw_texture, c.main_raw);
+  Il2CppObject *canvas = get_obj(api.graphic_canvas, c.main_raw);
+  Il2CppObject *root = canvas ? get_obj(api.canvas_root, canvas) : nullptr;
+  int32_t mode = -1, root_mode = -1;
+  if (canvas) get_val(api.canvas_mode, canvas, &mode);
+  if (root) get_val(api.canvas_mode, root, &root_mode);
+  Il2CppObject *wcam = root ? get_obj(api.canvas_world_cam, root) : nullptr;
+  LOGI("xr-a: diag: scene (%s): mainRawImg=%p enabled=%d activeAndEnabled=%d texture=%p%s | canvas=%p '%s' "
+       "renderMode=%d(%s) enabled=%d | root canvas '%s' renderMode=%d(%s) worldCamera='%s'",
+       when, static_cast<void *>(c.main_raw), get_bool(api.enabled, c.main_raw), get_bool(api.active_enabled, c.main_raw),
+       static_cast<void *>(tex), tex == nullptr ? "" : tex == c.main_rtt ? " (= mainRTT)" : " (not mainRTT)",
+       static_cast<void *>(canvas), canvas ? get_name(api.obj_name, canvas).c_str() : "-", mode, render_mode_name(mode),
+       get_bool(api.enabled, canvas), root ? get_name(api.obj_name, root).c_str() : "-", root_mode,
+       render_mode_name(root_mode), wcam ? get_name(api.obj_name, wcam).c_str() : "null");
+}
+
+// ---- notarget driver (game thread, MainMenu::Update while route A runs).
+struct NoTarget {
+  bool done = false, applied = false;
+  int64_t next_ns = 0;
+  int renulls = 0, checks_logged = 0, pending_ticks = 0;
+  const char *source = "?";
+};
+NoTarget nt;
+// AddCamera candidates while g_main_pending (Unity main thread only).
+intptr_t g_cand[kMaxCandidates] = {};
+int g_n_cand = 0;
+bool g_cand_overflow = false;
+
+void collect_candidate(Il2CppObject *camera) {
+  int32_t type = -1;
+  if (camera == nullptr) return;
+  if (!get_val(api.cam_type, camera, &type) || type != 1) return;  // Game cameras only
+  const intptr_t p = cached_ptr(camera);
+  if (p == 0) return;
+  for (int i = 0; i < g_n_cand; i++)
+    if (g_cand[i] == p) return;
+  if (g_n_cand < kMaxCandidates) {
+    g_cand[g_n_cand++] = p;
+  } else {
+    g_cand_overflow = true;
+  }
+}
+
+void maybe_collect_candidate(Il2CppObject *camera) {
+  if (g_main_pending.load(std::memory_order_relaxed)) collect_candidate(camera);
+}
+
+// The main camera's managed object: CBS._camera if it is the one we matched, else the enabled camera with our
+// native pointer.
+Il2CppObject *main_camera() {
+  const intptr_t m = g_main_native.load(std::memory_order_relaxed);
+  if (m == 0) return nullptr;
+  const Cbs c = read_cbs();
+  if (c.cam != nullptr && cached_ptr(c.cam) == m) return c.cam;
+  return camera_by_native(m, nullptr);
+}
+
+void notarget_null(Il2CppObject *cam, const char *why) {
+  Il2CppObject *rt = get_obj(api.target_tex, cam);
+  if (rt == nullptr) {
+    LOGI("xr-a: diag: notarget: %s: main camera '%s' (native %p) targetTexture already null", why,
+         get_name(api.obj_name, cam).c_str(), reinterpret_cast<void *>(cached_ptr(cam)));
+    nt.applied = true;
+    return;
+  }
+  const std::string before = describe_target(rt);
+  void *args[1] = {nullptr};
+  const bool ok = il::invoke(api.set_target, cam, args);
+  Il2CppObject *after = get_obj(api.target_tex, cam);
+  if (ok) nt.applied = true;
+  LOGI("xr-a: diag: notarget: %s: main camera '%s' (native %p, via %s): targetTexture %s -> set_targetTexture(null) "
+       "%s -> now %s",
+       why, get_name(api.obj_name, cam).c_str(), reinterpret_cast<void *>(cached_ptr(cam)), nt.source, before.c_str(),
+       ok ? "ok" : "THREW", describe_target(after).c_str());
+}
+
+void notarget_give_up(const char *why) {
+  g_nt_armed = false;
+  g_main_pending = false;
+  nt.done = true;
+  LOGW("xr-a: diag: notarget: %s; the experiment does nothing more", why);
+}
+
+void notarget_restore() {
+  g_nt_armed = false;
+  g_main_pending = false;
+  nt.done = true;
+  if (!nt.applied) {
+    LOGI("xr-a: diag: notarget: route A stopped; hooks no longer substitute (nothing was nulled)");
+    return;
+  }
+  Il2CppObject *cam = main_camera();
+  const Cbs c = read_cbs();
+  if (cam == nullptr || c.main_rtt == nullptr || api.set_target == nullptr) {
+    LOGW("xr-a: diag: notarget: route A stopped; can't restore the target (camera %p, CBS.mainRTT %p); the flat "
+         "view may stay stale until the game assigns it again",
+         static_cast<void *>(cam), static_cast<void *>(c.main_rtt));
+    return;
+  }
+  void *args[1] = {c.main_rtt};
+  const bool ok = il::invoke(api.set_target, cam, args);
+  LOGI("xr-a: diag: notarget: route A stopped; restored main camera targetTexture to CBS.mainRTT %s: %s",
+       describe_target(c.main_rtt).c_str(), ok ? "ok" : "THREW");
+}
+
+void notarget_tick(int64_t now, bool step3_ok) {
+  if (!g_notarget || nt.done) return;
+  if (!step3_ok) {
+    if (g_nt_armed.load() || g_main_pending.load()) notarget_restore();
+    return;  // not running yet (or failed: restored above)
+  }
+  if (!g_target_hooks_ok) {
+    notarget_give_up("the targetTexture hooks are not installed");
+    return;
+  }
+  resolve_api();
+  if (!api.cached_ptr || api.set_target == nullptr || api.target_tex == nullptr) {
+    notarget_give_up("UnityEngine.Object.m_CachedPtr or Camera.targetTexture accessors unavailable");
+    return;
+  }
+  if (g_main_native.load() == 0 && !g_main_pending.load()) {  // first tick after step 3 OK: arm
+    const Cbs c = read_cbs();
+    const intptr_t p = cached_ptr(c.cam);
+    if (p != 0) {
+      g_main_native = p;
+      nt.source = "CommonBackgroundScreen._camera";
+    } else {
+      g_main_pending = true;
+      LOGI("xr-a: diag: notarget: CommonBackgroundScreen._camera unavailable (instance %p, _camera %p); picking the "
+           "main camera from URP's XRLayout.AddCamera calls over the next 5 s",
+           static_cast<void *>(c.inst), static_cast<void *>(c.cam));
+      nt.next_ns = now + kRecheckEveryNs;
+      return;
+    }
+  }
+  if (g_main_pending.load()) {
+    if (now < nt.next_ns) return;
+    nt.next_ns = now + kRecheckEveryNs;
+    if (g_n_cand == 1 && !g_cand_overflow) {
+      g_main_native = g_cand[0];
+      g_main_pending = false;
+      nt.source = "the only Game camera in XRLayout.AddCamera";
+    } else if (g_n_cand > 1) {
+      notarget_give_up("more than one Game camera reached XRLayout.AddCamera; not guessing which is the main one");
+      return;
+    } else if (++nt.pending_ticks >= 3) {
+      notarget_give_up("no Game camera reached XRLayout.AddCamera in 15 s (are the XRLayout hooks installed?)");
+      return;
+    } else {
+      return;
+    }
+  }
+  if (!g_nt_armed.load()) {
+    g_nt_armed = true;
+    Il2CppObject *cam = main_camera();
+    LOGI("xr-a: diag: notarget: armed: main camera native %p (%s); hooks now substitute null for its RT only",
+         reinterpret_cast<void *>(g_main_native.load()), nt.source);
+    if (cam == nullptr) {
+      LOGW("xr-a: diag: notarget: main camera object not found right now; the re-check retries every 5 s");
+    } else {
+      notarget_null(cam, "one-shot");
+    }
+    nt.next_ns = now + kRecheckEveryNs;
+    return;
+  }
+  if (now < nt.next_ns) return;
+  nt.next_ns = now + kRecheckEveryNs;
+  // Follow a recreated CBS camera (only CBS._camera: a different camera is never touched).
+  const Cbs c = read_cbs();
+  const intptr_t cbs_native = cached_ptr(c.cam);
+  if (cbs_native != 0 && cbs_native != g_main_native.load() && std::strcmp(nt.source, "CommonBackgroundScreen._camera") == 0) {
+    LOGI("xr-a: diag: notarget: CommonBackgroundScreen._camera changed (native %p -> %p); following it",
+         reinterpret_cast<void *>(g_main_native.load()), reinterpret_cast<void *>(cbs_native));
+    g_main_native = cbs_native;
+  }
+  Il2CppObject *cam = main_camera();
+  if (cam == nullptr) {
+    if (nt.checks_logged++ < 12) LOGW("xr-a: diag: notarget: re-check: main camera object not found");
+    return;
+  }
+  Il2CppObject *rt = get_obj(api.target_tex, cam);
+  if (rt == nullptr) {
+    if (!nt.applied) nt.applied = true;
+    if (nt.checks_logged++ < 12) {
+      LOGI("xr-a: diag: notarget: re-check: main camera '%s' targetTexture still null (substitutions so far %" PRIu64
+           "; setter calls managed=%" PRIu64 " direct=%" PRIu64 ")",
+           get_name(api.obj_name, cam).c_str(), g_n_subst.load(), g_n_set_managed.load(), g_n_set_direct.load());
+    }
+    return;
+  }
+  if (nt.renulls >= kMaxRenull) {
+    notarget_give_up("the main camera's targetTexture keeps coming back by a path the hooks don't see");
+    return;
+  }
+  nt.renulls++;
+  char why[64];
+  snprintf(why, sizeof why, "re-check: target came back (re-null %d/%d)", nt.renulls, kMaxRenull);
+  notarget_null(cam, why);
+}
+
 }  // namespace
 
 void route_a_diag_early_init() {
   g_diag_on = prop("debug.zomg.xr.a.diag") != "0";
-  LOGI("xr-a: diag: %s (debug.zomg.xr.a.diag)", g_diag_on ? "on: camera probe and XRLayout hooks, 30 s after step 3 OK"
-                                                         : "off");
+  g_notarget = prop("debug.zomg.xr.a.notarget") == "1";
+  LOGI("xr-a: diag: %s (debug.zomg.xr.a.diag); notarget experiment %s (debug.zomg.xr.a.notarget)",
+       g_diag_on ? "on: targetTexture probe from start-up; camera/scene probe and XRLayout hooks, 30 s after step 3 OK"
+                 : "off",
+       g_notarget ? "ON: from step 3 OK the main camera renders with no targetTexture" : "off");
 }
 
 void route_a_diag_install_hooks() {
-  if (!g_diag_on) return;
+  if (!g_diag_on && !g_notarget) return;
   // Same rule as the game hooks: install only inside the il2cpp_init hook, with the API resolved.
   // install() needs these (required exports: all are null-free only if api::resolve() succeeded for them).
   if (il::api::il2cpp_domain_get == nullptr || il::api::il2cpp_class_from_name == nullptr ||
@@ -460,6 +1010,13 @@ void route_a_diag_install_hooks() {
   g_hooks_ok = a && p;
   LOGI("xr-a: diag: XRLayout hooks: AddCamera=%d AddPass=%d%s", a ? 1 : 0, p ? 1 : 0,
        a && p ? "" : " (counts in the probe lines stay 0 for a missing one)");
+  // Either one is enough: whichever IL2CPP kept as a real call sees every managed assignment.
+  bool s = hk::install<DiagCamSetTarget>(hk::Target{kUE, "Camera", "set_targetTexture", 1}.types({"UnityEngine.RenderTexture"}));
+  bool j = hk::install<DiagCamSetTargetInjected>(
+      hk::Target{kUE, "Camera", "set_targetTexture_Injected", 2}.types({"System.IntPtr", "System.IntPtr"}));
+  g_target_hooks_ok = s || j;
+  LOGI("xr-a: diag: targetTexture hooks: set_targetTexture=%d set_targetTexture_Injected=%d%s", s ? 1 : 0, j ? 1 : 0,
+       g_target_hooks_ok ? "" : " (no targetTexture probe; notarget does nothing)");
 }
 
 int route_a_color_space() {
@@ -474,7 +1031,8 @@ int route_a_color_space() {
   return cached;
 }
 
-void route_a_diag_tick(int64_t now, bool step3_ok) {
+namespace {
+void diag_tick(int64_t now, bool step3_ok) {
   if (!g_diag_on || pr.closed || !step3_ok) return;
   if (pr.start_ns == 0) {
     pr.start_ns = now;
@@ -482,15 +1040,18 @@ void route_a_diag_tick(int64_t now, bool step3_ok) {
     resolve_api();
     g_window = true;
     LOGI("xr-a: diag: step 3 OK: camera probe every 5 s for 30 s; XRLayout capture window open");
+    log_scene("step 3 OK");  // before notarget's one-shot (route_a_diag_tick runs diag first)
   }
   if (now < pr.next_ns) return;
   if (pr.count >= kProbes) {
     g_window = false;
     pr.closed = true;
+    log_scene("window end");
     LOGI("xr-a: diag: window closed after %d probes; final counts: AddCamera=%" PRIu64 " (enableXR=%" PRIu64
-         ", XR-supported=%" PRIu64 ") AddPass=%" PRIu64 " (emptyPass=%" PRIu64 ", enabled=%" PRIu64 ")",
+         ", XR-supported=%" PRIu64 ") AddPass=%" PRIu64 " (emptyPass=%" PRIu64 ", enabled=%" PRIu64
+         ") | targetTexture setter calls managed=%" PRIu64 " direct=%" PRIu64 ", notarget substitutions=%" PRIu64,
          pr.count, g_n_cam.load(), g_n_cam_xr.load(), g_n_cam_supported.load(), g_n_pass.load(), g_n_pass_empty.load(),
-         g_n_pass_enabled.load());
+         g_n_pass_enabled.load(), g_n_set_managed.load(), g_n_set_direct.load(), g_n_subst.load());
     return;
   }
   pr.next_ns += kProbeEveryNs;
@@ -499,6 +1060,12 @@ void route_a_diag_tick(int64_t now, bool step3_ok) {
   pr.count++;
   g_cap_cam = kCapCam;  // the hooks log URP's next calls
   g_cap_pass = kCapPass;
+}
+}  // namespace
+
+void route_a_diag_tick(int64_t now, bool step3_ok) {
+  diag_tick(now, step3_ok);
+  notarget_tick(now, step3_ok);  // debug.zomg.xr.a.notarget; independent of the diag gate
 }
 
 }  // namespace zomg::xr
