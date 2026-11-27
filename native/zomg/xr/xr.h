@@ -12,6 +12,8 @@
 //           XRDisplaySubsystem drives: URP renders each eye into our swapchain images. Needs the APK patched
 //           with --immersive --xr-provider (adds our UnitySubsystemsManifest.json) and -e unity -force-gles.
 //           Optional debug.zomg.xr.a.skippresent=0 keeps Unity presenting to the hidden window (default 1).
+//           Optional debug.zomg.xr.a.trace=1 hooks libunity's plugin-load path around Create and dumps its state
+//           (v57.4 offsets, build-id and byte-signature checked; xr_route_a_trace.cpp). Default off.
 // Optional: debug.zomg.xr.origswap=0 skips the game's own eglSwapBuffers (experiment: does the hidden
 // window's swap throttle the frame loop?). Default 1.
 // Optional: debug.zomg.xr.pbuffer=auto|on|off (default auto; probe and session modes). When libunity's

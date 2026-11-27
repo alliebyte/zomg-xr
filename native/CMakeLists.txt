@@ -91,9 +91,11 @@ if(ZOMG_XR)
   target_link_libraries(zomg EGL GLESv3 android)
 endif()
 if(ZOMG_XR_A)
-  target_sources(zomg PRIVATE zomg/xr/xr_route_a.cpp)
+  # xr_route_a_trace.cpp: dev diagnostic for route A's Create (runtime gate debug.zomg.xr.a.trace=1).
+  target_sources(zomg PRIVATE zomg/xr/xr_route_a.cpp zomg/xr/xr_route_a_trace.cpp)
   target_include_directories(zomg SYSTEM PRIVATE ${ZOMG_UNITY_XR_INCLUDE})
-  set_source_files_properties(zomg/xr/xr_route_a.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+  set_source_files_properties(zomg/xr/xr_route_a.cpp zomg/xr/xr_route_a_trace.cpp
+                              PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
 endif()
 target_compile_options(zomg PRIVATE -Wall -Wextra)
 target_compile_features(zomg PRIVATE cxx_std_20)

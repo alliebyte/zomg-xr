@@ -96,3 +96,45 @@ Static findings from M2.2, from the IL2CPP name index and `strings`/`nm` on the 
   - whether the match camera is orthographic;
   - whether `ScreenClear` is the only clear.
   - A runtime probe that enumerates `Camera.allCameras` and the active canvases would answer these.
+
+## libunity plugin-load path (v57.4, stripped; il2cpp-scout, 2026-11-26)
+File VAs in `libunity.so`, found by string xrefs (M/H). These are version-specific; re-derive them on any game update.
+- **`Create`:** the icall `SubsystemDescriptorBindings::Create` (`+0x736ff0`) is a thunk to `CreateSubsystem` (`+0xbdead4`). In order it:
+  1. returns an existing instance if one is already present;
+  2. takes the managed-provider path if `desc+0x98` is non-empty;
+  3. on the native path, takes the plugin object at `desc+0x38`, with its name at `+0x50` and a loaded flag at `+0xd0`, and calls `LoadPlugin` (`+0x90ee54`);
+  4. then calls `desc->vtable[0x18]` (CreateImpl: lifecycle-provider lookup) and `inst->vtable[0x10]` (Initialize).
+  - No XR-enabled or `boot.config` check sits in this path.
+- **`LoadPlugin` → `FindPlugin` (`+0x90e848`):**
+  - caches results;
+  - strips the extension;
+  - resolves the path through JNI `findLibrary` (`+0xabf0d4`), also retrying without `lib`;
+  - calls `dlopen(path, RTLD_NOW)` (`+0xb5d768`);
+  - dlsyms 8 plugin exports;
+  - calls `RegisterPlugin` (`+0x90e358`).
+- **`RegisterPlugin`** calls `UnityPluginLoad`, but returns early with no call if the dlopen handle is already in the plugin list (`+0x1bc0100`).
+- **Discovery** only registers descriptors. The plugin is loaded lazily, at `Create`. The exception is `boot.config` `xrsdk-pre-init-library`, which loads it at startup (not traced).
+- **Open (A1e):** `Create` returned 0 with no Unity log line at all, although every failure path should log. Diagnostic hooks are gated on `debug.zomg.xr.a.trace=1`.
+- **Corrections from xr-engineer's disassembly (M/H):**
+  - **Strings:** these are Unity `core::string`, not libc++. Each is 32 B with a tag in byte 31: below 0x40 the string is inline, with length 31−tag; otherwise there is a pointer at +0 and a length at +0x10.
+  - **Descriptor fields:** the id is at `desc+0x08`; `desc+0x70` is the provider library on the managed path only; `desc+0x98`/`+0xa8` hold the managed path and its length.
+  - **Native path, in order:**
+    1. log `Loading plugin…`;
+    2. extension check (`a`, `lib` or `cpp` means static: skip `LoadPlugin`);
+    3. `loaded` flag at `+0xd0`;
+    4. `LoadPlugin(name, plugin+0xd8, 1, 0)`;
+    5. CreateImpl;
+    6. Initialize.
+  - **Instances:** an existing instance returns non-null, so it can't explain a result of 0.
+  - **`dlopen`:** `LoadPlugin` calls the dlopen wrapper `(path, log_error, failed_out)` itself. If the resolved path equals the name, it returns without calling `dlopen`.
+  - **`RegisterPlugin`:**
+    - it also skips `UnityPluginLoad` when table[3] is null;
+    - it skips it off the main thread too, logging `Plugin loading is only allowed on main thread`;
+    - the plugin list is guarded by a mutex at `+0x1bc0200`.
+  - **Logging:** `[Subsystems]` messages use log type 5, which is probably filtered in this release player. So A1e's silence is not evidence that no failure path ran.
+- **Prototypes (verified in disassembly by xr-engineer):**
+  - `FindPlugin(const char*)` returns a `core::string*` and is never null in v57.4.
+  - `LoadPlugin(name, void **handle_out, bool log_error, bool *failed_out) -> const char*`. `CreateSubsystem` calls it as `(name, plugin+0xd8, 1, nullptr)`. It skips `dlopen` when FindPlugin's path is empty or equals the name.
+  - The dlopen wrapper reads `dlerror` only when `log_error` is set.
+  - `RegisterPlugin(handle, table)` returns void.
+- **Signature policy for libunity hooks:** pin the build-id plus an FNV-1a-64 hash of N bytes at each offset. **Never put raw game bytes in source or logs.** Hashing scripts stay in the scratchpad.

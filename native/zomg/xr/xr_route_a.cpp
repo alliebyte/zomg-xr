@@ -810,13 +810,16 @@ void do_create() {
   LOGI("xr-a: step 2: calling SubsystemDescriptorBindings::Create(%p) on tid=%d '%s'; Unity should now load libzomg "
        "as plugin '%s' and call UnityPluginLoad",
        reinterpret_cast<void *>(gm.desc_ptr), gettid(), tname, kPluginName);
+  route_a_trace_before_create(gm.desc_ptr, reinterpret_cast<const void *>(create));  // no-op without the prop
   intptr_t ptr = 0;
   try {
     ptr = create(gm.desc_ptr);
   } catch (...) {
+    route_a_trace_create_threw();  // no-op without the prop
     fail("SubsystemDescriptorBindings::Create threw");
     return;
   }
+  route_a_trace_after_create(gm.desc_ptr, ptr);
   LOGI("xr-a: step 2: Create -> %p (UnityPluginLoad called=%d, provider registered=%d, lifecycle Initialize=%d)",
        reinterpret_cast<void *>(ptr), g_plugin_loaded.load(), g_registered.load(), g_lc_init.load());
   if (ptr == 0) {
@@ -987,7 +990,10 @@ void route_a_early_init() {
   g_skip_present = prop("debug.zomg.xr.a.skippresent") != "0";
   LOGI("xr-a: route A armed: plugin '%s', display '%s', skipPresentToMainScreen=%d; waiting for the main menu",
        kPluginName, kDisplayId, g_skip_present ? 1 : 0);
+  route_a_trace_early_init();  // debug.zomg.xr.a.trace
 }
+
+bool route_a_plugin_load_called() { return g_plugin_loaded.load(); }
 
 void route_a_on_menu_update() {
   int64_t now = now_ns();

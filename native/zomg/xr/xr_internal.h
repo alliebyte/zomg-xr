@@ -206,6 +206,19 @@ void route_a_early_init();
 // From the MainMenu::Update hook (game thread): finds, creates and starts our XR display subsystem, then logs
 // its status every 5 s, and stops it after a failure.
 void route_a_on_menu_update();
+// True once UnityPluginLoad reached this copy's handler (any thread).
+bool route_a_plugin_load_called();
+// ---- Route A step-2 trace (xr_route_a_trace.cpp), dev only: debug.zomg.xr.a.trace=1 in mode a. Without the prop
+// all four return at once. Game thread, except early_init (from route_a_early_init).
+void route_a_trace_early_init();
+// Right before SubsystemDescriptorBindings::Create(desc): installs the plugin-load hooks once (build-id and
+// per-function signature hashes checked first), logs the state Create reads, then opens the Create window (the
+// dlopen hook forces log_error off only on this thread while it is open).
+void route_a_trace_before_create(intptr_t desc, const void *create_fn);
+// Right after Create returned `result`: closes the window, logs the state again, the hook call counts and a verdict.
+void route_a_trace_after_create(intptr_t desc, intptr_t result);
+// Instead of after_create when Create threw: closes the window only.
+void route_a_trace_create_threw();
 #endif
 
 }  // namespace zomg::xr
