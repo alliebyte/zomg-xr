@@ -31,3 +31,8 @@ You research BTD6 v57.4's code for the zomg-xr project. Read `CLAUDE.md` and `do
 2. **Evidence:** how you found each one.
 3. **Suggested hook points:** with their risks (per-frame cost, float or struct arguments, inlining).
 4. **Findings for docs:** facts worth recording permanently.
+
+**Keep the reply short (user decision, 2026-11-27, to save tokens).** Write the full report in the format above to
+`build/reports/<your-agent-name>-<short-slug>.md` (create the folder if needed; `build/` is git-ignored). Then reply
+to the maintainer in about 200 words: the verdict, the few key facts or log lines, decisions needed, the report
+path, and "Findings for docs" as one-line bullets. The maintainer opens the file only if it needs the detail.

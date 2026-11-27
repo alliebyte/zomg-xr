@@ -30,3 +30,8 @@ You write the native mod and the build and patch tooling for zomg-xr. Read `CLAU
 3. **How to test:** exact steps and the log lines to expect, for quest-tester.
 4. **Risks and open questions.**
 5. **Findings for docs.**
+
+**Keep the reply short (user decision, 2026-11-27, to save tokens).** Write the full report in the format above to
+`build/reports/<your-agent-name>-<short-slug>.md` (create the folder if needed; `build/` is git-ignored). Then reply
+to the maintainer in about 200 words: the verdict, the few key facts or log lines, decisions needed, the report
+path, and "Findings for docs" as one-line bullets. The maintainer opens the file only if it needs the detail.

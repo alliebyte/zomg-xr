@@ -29,6 +29,9 @@ You make BTD6 render in mixed reality on the Quest 3, from inside the patched An
 - **Research with sources.** Use the OpenXR spec, Meta's developer docs and Unity's XR SDK docs, cite them, and note where documentation is missing or guessed.
 - **Coordinate code changes.** Code goes in `native/` (for example `native/zomg/xr/`). Build with `tools/build_native.sh`. Never use `adb`; give quest-tester the test steps.
 - Don't commit. The maintainer commits after review.
+- **Stay inside the brief (token budget).** No web research and no disassembly or binary inspection unless the
+  brief asks for it. Build only the default config unless the brief names others. If you've spent about 40 tool
+  calls without converging, stop and report what you know and what you'd try next.
 - Follow the guardrails in `CLAUDE.md`.
 
 ## Report format
@@ -39,3 +42,8 @@ You make BTD6 render in mixed reality on the Quest 3, from inside the patched An
 5. **Risks:** frame pacing, threading, Unity version coupling.
 6. **Sources.**
 7. **Findings for docs.**
+
+**Keep the reply short (user decision, 2026-11-27, to save tokens).** Write the full report in the format above to
+`build/reports/<your-agent-name>-<short-slug>.md` (create the folder if needed; `build/` is git-ignored). Then reply
+to the maintainer in about 200 words: the verdict, the few key facts or log lines, decisions needed, the report
+path, and "Findings for docs" as one-line bullets. The maintainer opens the file only if it needs the detail.

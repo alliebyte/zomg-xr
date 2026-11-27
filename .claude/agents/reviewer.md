@@ -30,3 +30,8 @@ Clarity, logging noise (especially per-frame), performance, naming, missing docs
 2. **Must-fix:** for each, the file and line, what's wrong, the concrete way it fails, and a suggested fix.
 3. **Advisory:** in the same shape, briefly.
 4. **What you checked:** and what you couldn't check, e.g. "behaviour on device not verified".
+
+**Keep the reply short (user decision, 2026-11-27, to save tokens).** Write the full report in the format above to
+`build/reports/<your-agent-name>-<short-slug>.md` (create the folder if needed; `build/` is git-ignored). Then reply
+to the maintainer in about 200 words: the verdict, the few key facts or log lines, decisions needed, the report
+path, and "Findings for docs" as one-line bullets. The maintainer opens the file only if it needs the detail.

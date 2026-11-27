@@ -110,6 +110,7 @@ Code: `native/zomg/il2cpp_api.{h,cpp}` (exports), `il2cpp_helpers.{h,cpp}` (help
 - **Gates:**
   - build: CMake `ZOMG_DEV_AUTOROUND`, which is the env var of the same name in `build_native.sh` (default ON). OFF builds contain 0 `autoround` strings.
   - runtime: `debug.zomg.autoround=1`, read once at load. Optional `debug.zomg.autoround.map` (default `Tutorial`) and `.difficulty` (default: `DifficultyType::Easy`). The mode is always Standard.
+  - runtime, `debug.zomg.autoround=menu` (M2.2): title → main menu only, then `Done` on the first MainMenu update (`autoround: menu mode: reached main menu; stopping`). `.map`/`.difficulty` are ignored. Use it for immersive XR runs, where the user can't tap past the title screen. Only exactly `1` or `menu` enable the gate.
 - **States:** WaitTitle → WaitMenu → Loaded → Running → Done or GaveUp. Every lookup or invoke failure logs `autoround: gave up: …`, and the game keeps running.
   - Delays: 2 s after the first title `Update`, 5 s after MainMenu goes live, 2 s after match ready.
   - Deadlines: 120 s on the title screen, 60 s from the click to MainMenu, 120 s for `UI.instance`, and 120 s from LoadGame to the gate.
