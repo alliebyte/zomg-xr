@@ -439,6 +439,9 @@ void on_il2cpp_ready() {
   }
   start_graphics_watchdog();
   if (g_mode == Mode::Session || g_mode == Mode::RouteA) start_instance_thread();
+#if ZOMG_XR_A
+  if (g_mode == Mode::RouteA) route_a_diag_install_hooks();  // inside the il2cpp_init hook; debug.zomg.xr.a.diag
+#endif
 }
 
 void on_menu_update() {

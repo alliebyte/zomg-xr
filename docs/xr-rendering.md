@@ -148,3 +148,18 @@ File VAs in `libunity.so`, found by string xrefs (M/H). These are version-specif
   - **`FindPlugin` caches misses for the life of the process** (map at `+0x1bc0280`). It strips `.dll`/`.so`/`.lib`/`.dylib`/`.bundle` and retries.
   - **An absolute-path `libraryName` can never work.** `libzomg` and `libzomg.so` both end up as the same `zomg` lookup.
   - **A1f:** `findLibrary("zomg")` failed, cause unknown. xr-engineer is adding a probe, plus a pinned fallback hook on `Lookup` (`debug.zomg.xr.a.resolve`, default on in mode `a`).
+
+## Route A step 4 notes (A1g, 2026-11-26)
+- **Colour space and swapchain format:**
+  - BTD6 v57.4 uses **gamma colour space** (H). Unity refused our sRGB XR texture descriptions with 6 `sRGB formats are not supported in gamma mode` warnings at the first frame, one per image. That is the prime suspect for the magenta eyes.
+  - Route A now picks RGBA8 (`0x8058`) for gamma projects; override with `debug.zomg.xr.a.format=auto|unorm|srgb|srgb-noflag`.
+  - OpenXR treats non-sRGB formats as linear, so expect a washed-out image until sRGB-without-encode is solved.
+- **Runtime swapchain formats (Quest 3, 210.137):** `0x8fbe` first, then `0x8c43` and `0x8058`. The only blend mode without passthrough is OPAQUE.
+- **Frame pacing:** with skipPresent, Unity frames follow `xrWaitFrame` (mean about 10.3 ms against an 11.11 ms predicted period), and Unity's own `eglSwapBuffers` stops.
+- **URP 17 XR gate (Graphics master; M for 17.3):** URP renders XR only for a **Base** camera that meets all of these:
+  - type Game or VR;
+  - `targetTexture == null`;
+  - `allowXRRendering`;
+  - `XRSystem.displayActive` (`s_Display.running`).
+  - Otherwise it uses `emptyPass`.
+- **Probes:** `XRLayout.AddCamera/AddPass` survive as managed code, and route A hooks them (`debug.zomg.xr.a.diag`, default 1). `UnityEngine.XR.XRSettings` is stripped entirely. Avoid `CameraExtensions.GetUniversalAdditionalCameraData` in probes: it adds the component when it's missing.

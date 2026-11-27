@@ -149,6 +149,9 @@ struct SwapchainInfo {
   const XrSwapchainImageOpenGLESKHR *images = nullptr;
 };
 bool swapchain_info(int eye, SwapchainInfo *out);  // false before the session exists
+// Swapchain colour format order: false (default) SRGB8_ALPHA8 then RGBA8; true RGBA8 (UNORM) then SRGB8_ALPHA8.
+// Takes effect only if called before the session is created (read once there). Any thread.
+void set_swapchain_prefer_unorm(bool unorm);
 struct SplitFrame {
   bool open = false;  // xrBeginFrame succeeded; split_frame_end must be called
   bool should_render = false;
@@ -223,6 +226,19 @@ void route_a_trace_before_create(intptr_t desc, const void *create_fn);
 void route_a_trace_after_create(intptr_t desc, intptr_t result);
 // Instead of after_create when Create threw: closes the window only.
 void route_a_trace_create_threw();
+// ---- Route A step-4 diagnostics (xr_route_a_diag.cpp), mode a only. Gate: debug.zomg.xr.a.diag (default 1;
+// 0 = no hooks, no camera probe). All bounded; managed code only on the game (Unity main) thread.
+// From route_a_early_init (Java main thread): reads the props.
+void route_a_diag_early_init();
+// From on_il2cpp_ready (inside the il2cpp_init hook, before the game runs managed code): installs the
+// XRLayout.AddCamera/AddPass hooks if the gate is on and the IL2CPP API resolved. Logs and continues on failure.
+void route_a_diag_install_hooks();
+// Game thread, from the MainMenu::Update hook: QualitySettings.activeColorSpace, read once (cached).
+// -1 unknown (getter missing or failed), 0 gamma, 1 linear.
+int route_a_color_space();
+// Game thread, Running phase: after step 3 OK, every 5 s for 30 s, logs Camera.allCameras, their URP data and
+// the XRSystem state, and arms a bounded capture of URP's next XRLayout.AddCamera/AddPass calls.
+void route_a_diag_tick(int64_t now_ns, bool step3_ok);
 #endif
 
 }  // namespace zomg::xr

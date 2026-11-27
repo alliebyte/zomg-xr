@@ -21,8 +21,10 @@
 //  - Step 4: our OpenXR swapchain images are wrapped as Unity XR textures (CreateTexture with the GL texture
 //    name as nativePtr) and handed out as the two render passes (multi-pass). PopulateNextFrameDesc begins
 //    the OpenXR frame and acquires both images; SubmitCurrentFrame releases them and ends the frame with a
-//    projection layer. A sampled frame is pre-cleared to magenta and its centre pixel read back after
-//    Unity rendered: anything but magenta means Unity drew into our swapchain.
+//    projection layer. A sampled frame is pre-cleared to magenta and a 5x5 pixel grid per eye read back after
+//    Unity rendered: anything but magenta means Unity drew into our swapchain. The swapchain colour format follows
+//    the project's colour space (choose_swapchain_format; debug.zomg.xr.a.format). xr_route_a_diag.cpp logs the
+//    cameras and URP's XR layout decisions (debug.zomg.xr.a.diag).
 //
 // Threads: the lifecycle and main-thread provider callbacks run on Unity's main thread (no OpenXR there); the
 // graphics-thread provider runs on Unity's render thread with its EGL context current, where all session,
@@ -109,6 +111,12 @@ std::atomic<uint64_t> g_populate{0}, g_submit{0}, g_layers{0}, g_frames_out{0};
 std::atomic<bool> g_failed{false};  // gfx thread asks the game thread to stop the subsystem
 std::atomic<bool> g_created{false};  // SubsystemDescriptorBindings::Create returned a subsystem
 bool g_skip_present = true;         // debug.zomg.xr.a.skippresent (default 1)
+// debug.zomg.xr.a.format: auto (default: UNORM swapchain in gamma projects or when the colour space is unknown,
+// sRGB in linear ones), unorm, srgb, or srgb-noflag (sRGB swapchain, but the Unity XR textures are created without
+// kUnityXRRenderTextureFlagsSRGB). Decided on the game thread before Create; read on the graphics thread later.
+enum class FormatMode { Auto, Unorm, Srgb, SrgbNoFlag };
+FormatMode g_format_mode = FormatMode::Auto;  // set in route_a_early_init, before our threads exist
+std::atomic<bool> g_srgb_flag_off{false};      // set before Create; read in make_textures (graphics thread)
 
 void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void fail(const char *fmt, ...) {
@@ -212,13 +220,30 @@ void clear_magenta(int eye) {
   detach();
 }
 
-void read_centre(int eye, uint8_t px[4]) {
+// Pixel check: a kGrid x kGrid grid of single pixels at the cell centres of one eye's image (row 0 at the bottom,
+// GL convention). 25 1x1 reads on a sampled frame only; the first one waits for Unity's rendering to finish.
+constexpr int kGrid = 5;
+struct Grid {
+  uint8_t px[kGrid * kGrid][4] = {};
+  bool gl_error = false;
+};
+void read_grid(int eye, Grid *g) {
   GlSave save;
+  for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {
+  }  // bounded: a lost/robust context can return errors forever
   attach(gx.img[eye][gx.frame.idx[eye]]);
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
-  glReadPixels(gx.sc[eye].width / 2, gx.sc[eye].height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+  const int w = gx.sc[eye].width, h = gx.sc[eye].height;
+  for (int gy = 0; gy < kGrid; gy++) {
+    for (int gxi = 0; gxi < kGrid; gxi++) {
+      const int x = (2 * gxi + 1) * w / (2 * kGrid), y = (2 * gy + 1) * h / (2 * kGrid);
+      glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, g->px[gy * kGrid + gxi]);
+    }
+  }
+  g->gl_error = glGetError() != GL_NO_ERROR;
   detach();
 }
+bool is_magenta(const uint8_t *p) { return p[0] > 240 && p[1] < 16 && p[2] > 240; }
 
 bool make_textures() {
   for (int eye = 0; eye < 2; eye++) {
@@ -235,7 +260,9 @@ bool make_textures() {
     gx.count[eye] = gx.sc[eye].count;
   }
   for (int eye = 0; eye < 2; eye++) {
-    const bool srgb = gx.sc[eye].format == GL_SRGB8_ALPHA8;
+    // Only with an sRGB swapchain, and not in srgb-noflag mode. In a gamma project Unity refuses sRGB
+    // RenderTextures ("sRGB formats are not supported in gamma mode, fallback to a UNorm format", run A1g).
+    const bool srgb = gx.sc[eye].format == GL_SRGB8_ALPHA8 && !g_srgb_flag_off.load();
     for (uint32_t i = 0; i < gx.count[eye]; i++) {
       Zeroed<UnityXRRenderTextureDesc> zd;
       UnityXRRenderTextureDesc &d = zd.v;
@@ -261,7 +288,10 @@ bool make_textures() {
   LOGI("xr-a: step 4: wrapped the swapchain images as Unity XR textures: eye0 %u x %dx%d, eye1 %u x %dx%d, "
        "format 0x%" PRIx64 "%s; ids eye0[0]=%u eye1[0]=%u",
        gx.count[0], gx.sc[0].width, gx.sc[0].height, gx.count[1], gx.sc[1].width, gx.sc[1].height, gx.sc[0].format,
-       gx.sc[0].format == GL_SRGB8_ALPHA8 ? " (sRGB flag set)" : "", gx.tex[0][0], gx.tex[1][0]);
+       gx.sc[0].format != GL_SRGB8_ALPHA8 ? " (UNORM; sRGB flag off)"
+       : g_srgb_flag_off.load()           ? " (sRGB swapchain; sRGB flag OFF: srgb-noflag)"
+                                          : " (sRGB flag set)",
+       gx.tex[0][0], gx.tex[1][0]);
   return true;
 }
 
@@ -423,17 +453,39 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_submit(UnitySubsystemHandle, voi
   if (!gx.frame.open) return kUnitySubsystemErrorCodeSuccess;
   const bool both = gx.frame.ready[0] && gx.frame.ready[1];
   if (both && gx.sample_this_frame && gx.samples_logged < 64) {
-    uint8_t px[2][4] = {};
-    read_centre(0, px[0]);
-    read_centre(1, px[1]);
-    auto magenta = [](const uint8_t *p) { return p[0] > 240 && p[1] < 16 && p[2] > 240; };
-    bool drawn = !magenta(px[0]) && !magenta(px[1]);
     gx.samples_logged++;
-    LOGI("xr-a: %s centre pixels after Unity rendered (frame %" PRIu64 "): eye0 rgba(%u,%u,%u,%u) eye1 rgba(%u,%u,%u,%u)%s",
-         drawn ? "step 4: PIXELS:" : "pixel check:", gx.passes_frames, px[0][0], px[0][1], px[0][2], px[0][3], px[1][0],
-         px[1][1], px[1][2], px[1][3],
-         drawn ? " (not our magenta: Unity drew into the swapchain images)"
-               : " (still our magenta in at least one eye: Unity did not draw there)");
+    int drawn_eyes = 0;
+    for (int eye = 0; eye < 2; eye++) {
+      Grid g;
+      read_grid(eye, &g);
+      constexpr int kN = kGrid * kGrid, kCentre = kN / 2;
+      int other = 0, first = -1, second = -1;
+      for (int i = 0; i < kN; i++) {
+        if (is_magenta(g.px[i])) continue;
+        other++;
+        if (first < 0) {
+          first = i;
+        } else if (second < 0) {
+          second = i;
+        }
+      }
+      if (other > 0) drawn_eyes++;
+      // Three samples: the centre, then the first two non-magenta cells (or, if none, the bottom-left and
+      // top-right corners). Cell (cx,cy) with cy=0 at the bottom.
+      const int s1 = first >= 0 && first != kCentre ? first : first >= 0 && second >= 0 ? second : 0;
+      const int s2 = second >= 0 && second != kCentre && second != s1 ? second : kN - 1;
+      auto c = [&](int i, int k) { return static_cast<unsigned>(g.px[i][k]); };
+      LOGI("xr-a: %s eye%d grid %dx%d after Unity rendered (frame %" PRIu64 ", image %u): %d/%d not magenta | "
+           "centre rgba(%u,%u,%u,%u) cell(%d,%d) rgba(%u,%u,%u,%u) cell(%d,%d) rgba(%u,%u,%u,%u)%s",
+           other > 0 ? "step 4: PIXELS:" : "pixel check:", eye, kGrid, kGrid, gx.passes_frames, gx.frame.idx[eye], other,
+           kN, c(kCentre, 0), c(kCentre, 1), c(kCentre, 2), c(kCentre, 3), s1 % kGrid, s1 / kGrid, c(s1, 0), c(s1, 1),
+           c(s1, 2), c(s1, 3), s2 % kGrid, s2 / kGrid, c(s2, 0), c(s2, 1), c(s2, 2), c(s2, 3),
+           g.gl_error ? " [GL error during readback]" : "");
+    }
+    LOGI("xr-a: pixel check frame %" PRIu64 ": %s", gx.passes_frames,
+         drawn_eyes == 2   ? "Unity drew into both eyes' swapchain images"
+         : drawn_eyes == 1 ? "Unity drew into ONE eye only"
+                           : "all samples still our magenta: Unity did not draw into the swapchain images");
   }
   gx.sample_this_frame = false;
   if (split_frame_end(&gx.frame, both)) {
@@ -758,6 +810,33 @@ bool check_graphics_api() {
   return true;
 }
 
+// Step 1, game thread, before Create: pick the swapchain colour format from the project's colour space
+// (QualitySettings.activeColorSpace) and debug.zomg.xr.a.format. Gamma projects store gamma-encoded values, and Unity
+// won't create sRGB RenderTextures there (A1g), so auto picks RGBA8 (UNORM); a linear project gets SRGB8_ALPHA8.
+// Unknown colour space: assume gamma, as A1g's Unity warning showed for v57.4.
+void choose_swapchain_format() {
+  const int cs = route_a_color_space();
+  bool unorm = false, flag_off = false;
+  const char *why = "";
+  switch (g_format_mode) {
+    case FormatMode::Auto:
+      unorm = cs != 1;
+      why = cs == 0 ? "auto: gamma project" : cs == 1 ? "auto: linear project" : "auto: colour space unknown, assuming gamma (A1g)";
+      break;
+    case FormatMode::Unorm: unorm = true; why = "forced: debug.zomg.xr.a.format=unorm"; break;
+    case FormatMode::Srgb: why = "forced: debug.zomg.xr.a.format=srgb"; break;
+    case FormatMode::SrgbNoFlag:
+      flag_off = true;
+      why = "forced: debug.zomg.xr.a.format=srgb-noflag";
+      break;
+  }
+  set_swapchain_prefer_unorm(unorm);
+  g_srgb_flag_off = flag_off;
+  LOGI("xr-a: step 1: swapchain format: %s first, Unity XR texture sRGB flag %s (%s; colour space %s)",
+       unorm ? "RGBA8 (UNORM, 0x8058)" : "SRGB8_ALPHA8 (0x8c43)", unorm || flag_off ? "off" : "on", why,
+       cs == 0 ? "Gamma" : cs == 1 ? "Linear" : "unknown");
+}
+
 // What the stripped managed IntegratedSubsystemDescriptor<T>.Create() does after the icall (UnityCsReference
 // 6000.3): `if (subsystem != null) subsystem.m_SubsystemDescriptor = this;`. Without it, the wrapper's
 // subsystemDescriptor is null for anyone who reads it (Project06-VR's lesson).
@@ -988,9 +1067,18 @@ void log_status(int64_t now) {
 
 void route_a_early_init() {
   g_skip_present = prop("debug.zomg.xr.a.skippresent") != "0";
+  const std::string fm = prop("debug.zomg.xr.a.format");
+  g_format_mode = fm == "unorm"         ? FormatMode::Unorm
+                  : fm == "srgb"        ? FormatMode::Srgb
+                  : fm == "srgb-noflag" ? FormatMode::SrgbNoFlag
+                                        : FormatMode::Auto;
+  if (!fm.empty() && fm != "auto" && g_format_mode == FormatMode::Auto) {
+    LOGW("xr-a: unknown debug.zomg.xr.a.format='%s' (auto|unorm|srgb|srgb-noflag); using auto", fm.c_str());
+  }
   LOGI("xr-a: route A armed: plugin '%s', display '%s', skipPresentToMainScreen=%d; waiting for the main menu",
        kPluginName, kDisplayId, g_skip_present ? 1 : 0);
   route_a_trace_early_init();  // debug.zomg.xr.a.trace
+  route_a_diag_early_init();   // debug.zomg.xr.a.diag
 }
 
 bool route_a_plugin_load_called() { return g_plugin_loaded.load(); }
@@ -1004,7 +1092,12 @@ void route_a_on_menu_update() {
       if (!run_subsystem_manager_cctor()) {
         gm.phase = Phase::Gave_up;
       } else if (find_descriptor(gm.scans == 0 || gm.scans == 9)) {
-        gm.phase = check_graphics_api() ? Phase::Create : Phase::Gave_up;
+        if (check_graphics_api()) {
+          choose_swapchain_format();  // before Create: the session (and its swapchains) follow Start
+          gm.phase = Phase::Create;
+        } else {
+          gm.phase = Phase::Gave_up;
+        }
       } else if (++gm.scans >= 10) {
         LOGE("xr-a: step 1: FAILED: no '%s' descriptor after %d s. Was the APK patched with --immersive "
              "--xr-provider (assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json)? Look for Unity's "
@@ -1024,6 +1117,7 @@ void route_a_on_menu_update() {
     case Phase::Running:
       check_gfx_start(now);
       log_status(now);
+      route_a_diag_tick(now, gm.passes_logged && !g_failed.load());  // debug.zomg.xr.a.diag; bounded, 30 s
       if (g_failed.load()) do_stop();
       return;
     case Phase::Gave_up:

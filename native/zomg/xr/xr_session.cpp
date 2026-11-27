@@ -28,6 +28,10 @@
 
 namespace zomg::xr {
 
+// Swapchain colour format preference (set_swapchain_prefer_unorm). Read once, when the session is created.
+static std::atomic<bool> g_prefer_unorm{false};
+void set_swapchain_prefer_unorm(bool unorm) { g_prefer_unorm.store(unorm); }
+
 namespace {
 
 enum Phase : int {
@@ -463,12 +467,18 @@ bool create_session(EGLDisplay dpy, EGLSurface surf) {
   }
   LOGD("xr: swapchain formats:%s", fl.c_str());
   g.format = 0;
-  for (int64_t want : {static_cast<int64_t>(GL_SRGB8_ALPHA8), static_cast<int64_t>(GL_RGBA8)}) {
+  // Default (prototype B, and route A in linear projects): sRGB first. Route A asks for UNORM first in gamma
+  // projects (set_swapchain_prefer_unorm, from the game thread before the session exists).
+  const bool unorm_first = g_prefer_unorm.load();
+  const int64_t order[2] = {unorm_first ? static_cast<int64_t>(GL_RGBA8) : static_cast<int64_t>(GL_SRGB8_ALPHA8),
+                            unorm_first ? static_cast<int64_t>(GL_SRGB8_ALPHA8) : static_cast<int64_t>(GL_RGBA8)};
+  for (int64_t want : order) {
     for (int64_t f : fmts)
       if (f == want && g.format == 0) g.format = f;
   }
   if (g.format == 0) g.format = fmts[0];
-  LOGI("xr: swapchain format 0x%llx (%s)", static_cast<unsigned long long>(g.format), gl_fmt_name(g.format));
+  LOGI("xr: swapchain format 0x%llx (%s; preferred %s first)", static_cast<unsigned long long>(g.format),
+       gl_fmt_name(g.format), unorm_first ? "RGBA8 (UNORM)" : "SRGB8_ALPHA8");
 
   for (int eye = 0; eye < 2; eye++) {
     Swapchain &s = g.sc[eye];
