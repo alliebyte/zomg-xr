@@ -101,16 +101,16 @@ int hooked_il2cpp_init(const char *domain_name) {
 
 __attribute__((constructor)) void zomg_init() {
   zomg::LogConfig cfg = zomg::log_init();
-#if ZOMG_XR
-  // Route A (debug.zomg.xr=a) makes Unity dlopen libzomg as its XR plugin. Normally that returns the copy the
-  // proxy loaded; if Unity ever opens a different file (e.g. the APK's copy while a hot-loaded one runs), the
-  // second copy must stay inert: no second set of hooks. Its UnityPluginLoad forwards to this copy. The first
-  // libzomg.so in the linker's load order is the primary (self_copy.h).
+  // A second copy of libzomg in the process must stay inert: no second set of hooks. Route A (debug.zomg.xr=a)
+  // makes Unity dlopen libzomg as its XR plugin; normally that returns the copy the proxy loaded, but if Unity
+  // ever opens a different file (e.g. the APK's copy while a hot-loaded one runs) that is a second copy, whose
+  // UnityPluginLoad forwards to this one. Checked in every build, not only with ZOMG_XR: any second load (a
+  // stale manifest, a future loader) must not hook twice. The first libzomg.so in the linker's load order is the
+  // primary (self_copy.h). zomg_init has internal linkage, so its address is this copy's.
   if (auto p = zomg::self_copy::find_primary(reinterpret_cast<const void *>(&zomg_init)); p.found && !p.is_self) {
     LOGE("libzomg: a second copy was loaded into the process (the first is %s); this copy stays inert", p.path);
     return;
   }
-#endif
   LOGI("libzomg loaded");
   int err = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, cfg.shadowhook_debug);
   if (err != 0) {

@@ -6,11 +6,16 @@
 //  - patch_apk.py --immersive --xr-provider adds assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json
 //    to base.apk: name "ZomgXR", libraryName "zomg", one display with id "zomg-display". At startup Unity's
 //    subsystem discovery turns that into an XRDisplaySubsystemDescriptor (SubsystemDescriptorStore).
-//  - Step 1, game thread (MainMenu::Update hook): find that descriptor.
+//  - Step 1, game thread (MainMenu::Update hook, i.e. Unity's main thread): run SubsystemManager's static
+//    constructor, then find that descriptor in SubsystemDescriptorStore.s_IntegratedDescriptors. Then check the
+//    graphics API (SystemInfo.graphicsDeviceType): anything but GLES3 fails here, before Unity loads our plugin.
 //  - Step 2, game thread: SubsystemDescriptorBindings::Create (icall) makes Unity load libzomg.so as the plugin
 //    and call our UnityPluginLoad, where we RegisterLifecycleProvider("ZomgXR", "zomg-display"). Unity then
-//    calls lifecycle Initialize (we register the main-thread and graphics-thread providers). Then
-//    IntegratedSubsystem::Start_Injected (icall) runs lifecycle Start, and graphics-thread Start.
+//    calls lifecycle Initialize (we register the main-thread and graphics-thread providers). We then do what
+//    the stripped managed IntegratedSubsystemDescriptor<T>.Create() does after the icall: if the managed
+//    wrapper's m_SubsystemDescriptor is null, set it to our descriptor. Then IntegratedSubsystem::Start_Injected
+//    (icall) runs lifecycle Start, and later graphics-thread Start. Success is judged by our own provider state
+//    (lifecycle Start, then graphics-thread Start); IsRunning_Injected is logged but not trusted.
 //  - Step 3, Unity's graphics thread: PopulateNextFrameDesc before each frame, SubmitCurrentFrame after it.
 //    On the game thread, XRDisplaySubsystem::GetRenderPassCount should become 2 once frames flow.
 //  - Step 4: our OpenXR swapchain images are wrapped as Unity XR textures (CreateTexture with the GL texture
@@ -29,8 +34,13 @@
 //    sees the session end; otherwise (context changed) it leaks all of them and the session stays alive with no
 //    frames. If the instance isn't ready yet, the next PopulateNextFrameDesc retries.
 //  - on the game thread, the next MainMenu::Update stops the display subsystem (Stop_Injected), so URP renders
-//    the flat camera again. The game keeps running either way.
-// Every icall's managed signature is checked (first parameter System.IntPtr) before its first call.
+//    the flat camera again; graphics-thread Stop then ends our OpenXR use if PopulateNextFrameDesc didn't.
+//  - if no display subsystem was ever created (a failure in step 1 or in Create), no provider callback can run,
+//    so the game thread ends our OpenXR use itself (the instance only) and route A stops there.
+//  The game keeps running either way.
+// Icall signatures (verify_icall): only called if il2cpp_resolve_icall found the icall. If the managed declaration
+// survived stripping it must match (one System.IntPtr parameter, the expected return type); if it was stripped
+// (as in v57.4), we log a warning and rely on the UnityCsReference 6000.3 declaration instead.
 //
 // ABI: the Unity XR SDK headers are from 2020.3-2021.2 (tools/unity_xr_headers.py). Every struct we allocate and
 // hand to Unity sits at the start of a zeroed 512-byte block (Zeroed<T>), so fields a newer Unity may have
@@ -97,6 +107,7 @@ std::atomic<bool> g_plugin_loaded{false}, g_registered{false}, g_lc_init{false},
 std::atomic<bool> g_gfx_started{false};
 std::atomic<uint64_t> g_populate{0}, g_submit{0}, g_layers{0}, g_frames_out{0};
 std::atomic<bool> g_failed{false};  // gfx thread asks the game thread to stop the subsystem
+std::atomic<bool> g_created{false};  // SubsystemDescriptorBindings::Create returned a subsystem
 bool g_skip_present = true;         // debug.zomg.xr.a.skippresent (default 1)
 
 void fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -107,7 +118,11 @@ void fail(const char *fmt, ...) {
   vsnprintf(why, sizeof why, fmt, ap);
   va_end(ap);
   bool was = g_failed.exchange(true);
-  if (!was) LOGE("xr-a: FAILED: %s (the display subsystem will be stopped from the game thread)", why);
+  if (!was) {
+    LOGE("xr-a: FAILED: %s %s", why,
+         g_created.load() ? "(the display subsystem will be stopped from the game thread)"
+                          : "(no display subsystem was created; route A stops here)");
+  }
 }
 
 // ---- Pose and projection: OpenXR (right-handed, -Z forward) to Unity (left-handed, +Z forward).
@@ -307,9 +322,8 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_start(UnitySubsystemHandle, void
   int renderer = g_graphics ? static_cast<int>(g_graphics->GetRenderer()) : -1;
   LOGI("xr-a: step 2: graphics-thread Start (tid=%d '%s', EGL context %p, GL '%s', renderer %d, skipPresent=%d)",
        gettid(), name, eglGetCurrentContext(), ver ? ver : "-", renderer, g_skip_present ? 1 : 0);
-  if (renderer != kUnityGfxRendererOpenGLES30) {
-    fail("Unity's renderer is %d, not GLES3 (11); this spike supports GLES only: launch with -e unity -force-gles",
-         renderer);
+  if (renderer != kUnityGfxRendererOpenGLES30) {  // unreachable after the step-1 and UnityPluginLoad checks
+    fail("renderer %d, not GLES3 (11): this spike supports GLES only; launch with -e unity -force-gles", renderer);
   }
   return kUnitySubsystemErrorCodeSuccess;
 }
@@ -433,8 +447,14 @@ UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_submit(UnitySubsystemHandle, voi
 UnitySubsystemErrorCode UNITY_INTERFACE_API gfx_stop(UnitySubsystemHandle, void *) {
   LOGI("xr-a: graphics-thread Stop (populate=%" PRIu64 " submit=%" PRIu64 ")", g_populate.load(), g_submit.load());
   if (gx.frame.open) split_frame_end(&gx.frame, false);
-  // The Unity textures still wrap the swapchain images; we keep both (the session may be leaked anyway). The
-  // FBO is ours, in Unity's context, which is current here.
+  // After a failure the game thread stops the subsystem, so PopulateNextFrameDesc may never run again to end our
+  // OpenXR use: do it here (Unity's context is current, no frame is open). That destroys the Unity textures
+  // first (destroy_unity_textures), then the swapchains, session and instance, or leaks them if the context
+  // changed. Without a failure, the Unity textures still wrap the swapchain images and we keep both.
+  if (g_failed.load() && !gx.split_disabled) {
+    gx.split_disabled = split_disable("route A failed (see the 'xr-a: FAILED' line); graphics-thread Stop");
+  }
+  // The FBO is ours, in Unity's context, which is current here.
   if (gx.fbo != 0) glDeleteFramebuffers(1, &gx.fbo);
   gx.fbo = 0;
   return kUnitySubsystemErrorCodeSuccess;
@@ -520,6 +540,14 @@ void plugin_load(IUnityInterfaces *ifaces) {
     fail("Unity has no IUnityXRDisplayInterface for this GUID");
     return;
   }
+  // Backstop for the step-1 graphics API check: register nothing unless Unity is on GLES3, so Create finds no
+  // lifecycle provider and returns null instead of starting a display we can't drive.
+  if (renderer != kUnityGfxRendererOpenGLES30) {
+    fail("renderer %d (%s), not GLES3 (11): this spike supports GLES only; launch with -e unity -force-gles; "
+         "registering no lifecycle provider",
+         renderer, renderer == kUnityGfxRendererVulkan ? "Vulkan" : "other");
+    return;
+  }
   static Zeroed<UnityLifecycleProvider> zlc;
   UnityLifecycleProvider &lc = zlc.v;
   lc.userData = nullptr;
@@ -541,13 +569,24 @@ struct Game {
   Phase phase = Phase::Find;
   int scans = 0;
   int64_t next_scan_ns = 0;
-  intptr_t desc_ptr = 0;   // IntegratedSubsystemDescriptor.m_Ptr (native descriptor)
-  intptr_t subsystem = 0;  // native subsystem pointer from SubsystemDescriptorBindings::Create
+  bool cctor_done = false;
+  intptr_t desc_ptr = 0;            // IntegratedSubsystemDescriptor.m_Ptr (native descriptor)
+  Il2CppObject *desc_obj = nullptr;  // the managed descriptor; kept alive by s_IntegratedDescriptors
+  intptr_t subsystem = 0;           // native subsystem pointer from SubsystemDescriptorBindings::Create
+  int64_t started_ns = 0;           // when Start_Injected returned
+  int updates_since_start = 0;
+  bool gfx_start_seen = false;
+  bool xr_released = false;          // Gave_up: our OpenXR use has ended (split_disable returned true)
   int64_t last_status_ns = 0;
   bool passes_logged = false;
   int status_lines = 0;
 };
 Game gm;
+
+// Graphics-thread Start must follow Start_Injected within this long (and this many game frames, so a paused
+// player loop doesn't count).
+constexpr int64_t kGfxStartTimeoutNs = 10'000'000'000LL;
+constexpr int kGfxStartMinUpdates = 300;
 
 using ResolveIcall = void *(*)(const char *);
 void *icall(const char *name) {
@@ -562,18 +601,45 @@ void *icall(const char *name) {
   return p;
 }
 
-// Our function-pointer casts assume each icall's managed declaration: exactly one parameter, System.IntPtr (the
-// native object, "_unity_self" for the *_Injected bindings), and the given return type. Checked once per icall
-// on the game thread before its first call; the verified signature is logged once at info level so it can be
-// recorded in the docs. A mismatch or a failed lookup logs an error and returns false (the caller fails/skips).
-bool verify_icall(const char *ns, const char *cls, const char *method, const char *want_ret) {
+// find_method without its "method not found" error line: a stripped wrapper is expected here.
+const MethodInfo *find_method_quiet(Il2CppClass *k, const char *name, int params) {
+  for (int depth = 0; k != nullptr && depth < 32; depth++) {
+    void *iter = nullptr;
+    while (const MethodInfo *m = il::api::il2cpp_class_get_methods(k, &iter)) {
+      const char *n = il::api::il2cpp_method_get_name(m);
+      if (n == nullptr || std::strcmp(n, name) != 0) continue;
+      if (params >= 0 && il::api::il2cpp_method_get_param_count(m) != static_cast<uint32_t>(params)) continue;
+      return m;
+    }
+    if (il::api::il2cpp_class_get_parent == nullptr) break;
+    k = il::api::il2cpp_class_get_parent(k);
+  }
+  return nullptr;
+}
+
+// Our function-pointer casts assume each icall's declaration: exactly one parameter, System.IntPtr (the native
+// object, "_unity_self" for the *_Injected bindings), and the given return type. Checked once per icall on the
+// game thread before its first call, and only for an icall il2cpp_resolve_icall found (`fn`):
+//  - managed declaration present: it must match; the verified signature is logged once at info level. A
+//    mismatch logs an error and returns false (the caller fails or skips).
+//  - managed declaration absent (stripped; v57.4 keeps only the icalls, docs/xr-rendering.md): warn and use
+//    `ref_sig`, the declaration in UnityCsReference 6000.3 (for *_Injected, the bindings generator's form of the
+//    instance extern there).
+bool verify_icall(const void *fn, const char *ns, const char *cls, const char *method, const char *want_ret,
+                  const char *ref_sig) {
+  if (fn == nullptr) {
+    LOGE("xr-a: signature check: %s.%s::%s: no icall resolved; not calling it", ns, cls, method);
+    return false;
+  }
   Il2CppClass *k = il::find_class(ns, cls);
   // Prefer the one-parameter overload; any other one is only looked up to log what is there instead.
-  const MethodInfo *m = k ? il::find_method(k, method, 1) : nullptr;
-  if (k != nullptr && m == nullptr) m = il::find_method(k, method, -1);
+  const MethodInfo *m = k ? find_method_quiet(k, method, 1) : nullptr;
+  if (k != nullptr && m == nullptr) m = find_method_quiet(k, method, -1);
   if (m == nullptr) {
-    LOGE("xr-a: signature check: managed method %s.%s::%s not found%s", ns, cls, method, k ? "" : " (no such class)");
-    return false;
+    LOGW("xr-a: signature check: %s.%s::%s: managed method stripped%s; using the UnityCsReference 6000.3 "
+         "signature %s",
+         ns, cls, method, k ? "" : " (with its class)", ref_sig);
+    return true;
   }
   const uint32_t n = il::api::il2cpp_method_get_param_count(m);
   std::string sig = il::type_name(il::api::il2cpp_method_get_return_type(m)) + " " + ns + "." + cls + "::" + method + "(";
@@ -590,7 +656,45 @@ bool verify_icall(const char *ns, const char *cls, const char *method, const cha
   return ok;
 }
 
+// The UnityCsReference 6000.3 declarations (Modules/Subsystems/*.bindings.cs, Modules/XR/Subsystems/Display/
+// XRDisplaySubsystem.bindings.cs) the icalls come from.
+constexpr const char *kSigCreate =
+    "System.IntPtr UnityEngine.SubsystemDescriptorBindings::Create(System.IntPtr descriptorPtr)";
+constexpr const char *kSigStart =
+    "System.Void UnityEngine.IntegratedSubsystem::Start_Injected(System.IntPtr _unity_self) (from 'extern public void Start()')";
+constexpr const char *kSigStop =
+    "System.Void UnityEngine.IntegratedSubsystem::Stop_Injected(System.IntPtr _unity_self) (from 'extern public void Stop()')";
+constexpr const char *kSigIsRunning =
+    "System.Boolean UnityEngine.IntegratedSubsystem::IsRunning_Injected(System.IntPtr _unity_self) (from 'extern internal bool IsRunning()')";
+constexpr const char *kSigPassCount =
+    "System.Int32 UnityEngine.XR.XRDisplaySubsystem::GetRenderPassCount_Injected(System.IntPtr _unity_self) (from 'extern public int GetRenderPassCount()')";
+
 constexpr size_t kArrayMaxLength = 0x18, kArrayData = 0x20;  // Il2CppArray on 64-bit
+
+// SubsystemManager's static constructor (StaticConstructScriptingClassMap) builds the native->managed class map
+// that native code uses to create the XRDisplaySubsystem wrapper. Run it before the descriptors are read (as
+// Project06-VR found necessary); game thread, so running it is allowed. Idempotent.
+bool run_subsystem_manager_cctor() {
+  if (gm.cctor_done) return true;
+  gm.cctor_done = true;
+  Il2CppClass *sm = il::find_class("UnityEngine", "SubsystemManager");
+  if (sm == nullptr) {
+    LOGW("xr-a: step 1: class UnityEngine.SubsystemManager not found; continuing without its static constructor");
+    return true;
+  }
+  if (il::api::il2cpp_runtime_class_init == nullptr) {
+    LOGW("xr-a: step 1: il2cpp_runtime_class_init missing; SubsystemManager's static constructor not run");
+    return true;
+  }
+  try {
+    il::api::il2cpp_runtime_class_init(sm);
+  } catch (...) {
+    fail("SubsystemManager's static constructor threw");
+    return false;
+  }
+  LOGI("xr-a: step 1: SubsystemManager static constructor run (tid=%d)", gettid());
+  return true;
+}
 
 // Looks for our descriptor in SubsystemDescriptorStore.s_IntegratedDescriptors. Logs what is there.
 bool find_descriptor(bool log_all) {
@@ -625,6 +729,7 @@ bool find_descriptor(bool log_all) {
     if (log_all) LOGI("xr-a: step 1:   [%d] %s id='%s' m_Ptr=%p", i, kn, id.c_str(), reinterpret_cast<void *>(ptr));
     if (id == kDisplayId && ptr != 0) {
       gm.desc_ptr = ptr;
+      gm.desc_obj = d;
       LOGI("xr-a: step 1: OK: our display descriptor exists (%s id='%s', native %p)", kn, id.c_str(),
            reinterpret_cast<void *>(ptr));
       return true;
@@ -633,34 +738,78 @@ bool find_descriptor(bool log_all) {
   return false;
 }
 
-void do_create() {
-  // SubsystemManager's static constructor builds the native->managed class map that native code uses to
-  // create the XRDisplaySubsystem wrapper; make sure it has run (game thread, so running it is allowed).
-  if (Il2CppClass *sm = il::find_class("UnityEngine", "SubsystemManager")) {
-    if (il::api::il2cpp_runtime_class_init) {
-      try {
-        il::api::il2cpp_runtime_class_init(sm);
-      } catch (...) {
-        fail("SubsystemManager's static constructor threw");
-        return;
-      }
-    }
-  } else {
-    LOGW("xr-a: class UnityEngine.SubsystemManager not found");
+// Step 1, after the descriptor: this spike's provider is GLES only. Fail before Create, so Unity never loads our
+// plugin or creates a display subsystem on another API. Returns false (after fail()) if not GLES3.
+bool check_graphics_api() {
+  const char *via = "?";
+  std::optional<int32_t> t = unity_graphics_device_type(&via);
+  if (!t) {
+    LOGW("xr-a: step 1: graphics API unknown (SystemInfo.graphicsDeviceType unavailable); relying on the "
+         "UnityPluginLoad check");
+    return true;
   }
+  if (*t != kUnityGfxRendererOpenGLES30) {  // GraphicsDeviceType and UnityGfxRenderer agree: 11 GLES3, 21 Vulkan
+    fail("renderer %d (%s, SystemInfo.graphicsDeviceType via %s), not GLES3 (11): this spike supports GLES only; "
+         "launch with -e unity -force-gles",
+         *t, *t == kUnityGfxRendererVulkan ? "Vulkan" : "other", via);
+    return false;
+  }
+  LOGI("xr-a: step 1: OK: renderer 11 (GLES3, via %s)", via);
+  return true;
+}
+
+// What the stripped managed IntegratedSubsystemDescriptor<T>.Create() does after the icall (UnityCsReference
+// 6000.3): `if (subsystem != null) subsystem.m_SubsystemDescriptor = this;`. Without it, the wrapper's
+// subsystemDescriptor is null for anyone who reads it (Project06-VR's lesson).
+void set_wrapper_descriptor(Il2CppObject *wrapper) {
+  Il2CppClass *wk = il::api::il2cpp_object_get_class(wrapper);
+  FieldInfo *f = wk ? il::find_field(wk, "m_SubsystemDescriptor") : nullptr;
+  auto off = wk ? il::field_offset(wk, "m_SubsystemDescriptor") : std::nullopt;
+  if (f == nullptr || !off) {
+    LOGW("xr-a: step 2: IntegratedSubsystem.m_SubsystemDescriptor not found (stripped?); wrapper left as is");
+    return;
+  }
+  std::string ftype = il::api::il2cpp_field_get_type ? il::type_name(il::api::il2cpp_field_get_type(f)) : "?";
+  if (ftype != "UnityEngine.ISubsystemDescriptor") {
+    LOGW("xr-a: step 2: m_SubsystemDescriptor has type %s, not UnityEngine.ISubsystemDescriptor; not writing it",
+         ftype.c_str());
+    return;
+  }
+  auto *cur = il::read_field<Il2CppObject *>(wrapper, *off);
+  if (cur != nullptr) {
+    LOGI("xr-a: step 2: wrapper's m_SubsystemDescriptor already set (%p%s)", static_cast<void *>(cur),
+         cur == gm.desc_obj ? ", our descriptor" : ", NOT our descriptor");
+    return;
+  }
+  if (gm.desc_obj == nullptr || !il::write_ref_field(wrapper, *off, gm.desc_obj)) {
+    LOGW("xr-a: step 2: could not set the wrapper's m_SubsystemDescriptor; continuing");
+    return;
+  }
+  LOGI("xr-a: step 2: set the wrapper's m_SubsystemDescriptor to our descriptor %p (it was null)",
+       static_cast<void *>(gm.desc_obj));
+}
+
+void do_create() {
   using CreateFn = intptr_t (*)(intptr_t);
   auto create = reinterpret_cast<CreateFn>(icall("UnityEngine.SubsystemDescriptorBindings::Create"));
   if (create == nullptr) {
     fail("SubsystemDescriptorBindings::Create icall missing");
     return;
   }
-  if (!verify_icall("UnityEngine", "SubsystemDescriptorBindings", "Create", "System.IntPtr")) {
-    fail("SubsystemDescriptorBindings::Create: managed signature not verified (see 'signature check' above)");
+  if (!verify_icall(reinterpret_cast<const void *>(create), "UnityEngine", "SubsystemDescriptorBindings", "Create",
+                    "System.IntPtr", kSigCreate)) {
+    fail("SubsystemDescriptorBindings::Create: managed signature does not match (see 'signature check' above)");
     return;
   }
-  LOGI("xr-a: step 2: calling SubsystemDescriptorBindings::Create(%p); Unity should now load libzomg as plugin "
-       "'%s' and call UnityPluginLoad",
-       reinterpret_cast<void *>(gm.desc_ptr), kPluginName);
+  if (gm.desc_ptr == 0) {  // never call the icall with a null descriptor
+    fail("SubsystemDescriptorBindings::Create: no native descriptor pointer");
+    return;
+  }
+  char tname[32] = {};
+  pthread_getname_np(pthread_self(), tname, sizeof tname);
+  LOGI("xr-a: step 2: calling SubsystemDescriptorBindings::Create(%p) on tid=%d '%s'; Unity should now load libzomg "
+       "as plugin '%s' and call UnityPluginLoad",
+       reinterpret_cast<void *>(gm.desc_ptr), gettid(), tname, kPluginName);
   intptr_t ptr = 0;
   try {
     ptr = create(gm.desc_ptr);
@@ -675,6 +824,7 @@ void do_create() {
     return;
   }
   gm.subsystem = ptr;
+  g_created = true;
   // The managed wrapper Unity created for it (SubsystemManager.InitializeIntegratedSubsystem): URP finds the
   // display through SubsystemManager.GetSubsystems, so it must exist.
   if (Il2CppClass *sm = il::find_class("UnityEngine", "SubsystemManager")) {
@@ -685,6 +835,7 @@ void do_create() {
         Il2CppClass *wk = il::api::il2cpp_object_get_class(wrapper);
         LOGI("xr-a: step 2: managed wrapper %p (%s)", static_cast<void *>(wrapper),
              wk && il::api::il2cpp_class_get_name ? il::api::il2cpp_class_get_name(wk) : "?");
+        set_wrapper_descriptor(wrapper);
       } else {
         LOGW("xr-a: step 2: no managed wrapper for %p in SubsystemManager; URP won't see the display",
              reinterpret_cast<void *>(ptr));
@@ -703,15 +854,16 @@ void do_start() {
     fail("IntegratedSubsystem::Start_Injected icall missing");
     return;
   }
-  if (!verify_icall("UnityEngine", "IntegratedSubsystem", "Start_Injected", "System.Void")) {
-    fail("IntegratedSubsystem::Start_Injected: managed signature not verified (see 'signature check' above)");
+  if (!verify_icall(reinterpret_cast<const void *>(start), "UnityEngine", "IntegratedSubsystem", "Start_Injected",
+                    "System.Void", kSigStart)) {
+    fail("IntegratedSubsystem::Start_Injected: managed signature does not match (see 'signature check' above)");
     return;
   }
-  if (running == nullptr) {
-    LOGW("xr-a: IsRunning_Injected icall missing; using lifecycle Start as the running state");
-  } else if (!verify_icall("UnityEngine", "IntegratedSubsystem", "IsRunning_Injected", "System.Boolean")) {
-    fail("IntegratedSubsystem::IsRunning_Injected: managed signature not verified (see 'signature check' above)");
-    return;
+  // IsRunning is only logged (Project06-VR found it unreliable), so a missing or mismatched one is skipped.
+  if (running != nullptr && !verify_icall(reinterpret_cast<const void *>(running), "UnityEngine",
+                                          "IntegratedSubsystem", "IsRunning_Injected", "System.Boolean",
+                                          kSigIsRunning)) {
+    running = nullptr;
   }
   try {
     start(gm.subsystem);
@@ -719,22 +871,40 @@ void do_start() {
     fail("IntegratedSubsystem::Start_Injected threw");
     return;
   }
-  bool r = false;
-  if (running == nullptr) {
-    r = g_lc_start.load();
-  } else {
+  int is_running = -1;
+  if (running != nullptr) {
     try {
-      r = running(gm.subsystem);
+      is_running = running(gm.subsystem) ? 1 : 0;
     } catch (...) {
     }
   }
-  LOGI("xr-a: step 2: %s: Start_Injected done; running=%d, lifecycle Start=%d",
-       r && g_lc_start.load() ? "OK" : "INCOMPLETE", r ? 1 : 0, g_lc_start.load());
-  if (!r) {
-    fail("subsystem not running after Start (lifecycle Start=%d)", g_lc_start.load());
+  // Judged by our provider's own state, not by IsRunning.
+  const bool ok = g_lc_start.load();
+  LOGI("xr-a: step 2: %s: Start_Injected done; lifecycle Start=%d, graphics-thread Start=%d (may follow on the next "
+       "frame), IsRunning=%d (logged only, not trusted)",
+       ok ? "OK" : "INCOMPLETE", ok ? 1 : 0, g_gfx_started.load() ? 1 : 0, is_running);
+  if (!ok) {
+    fail("lifecycle Start was not called by Start_Injected (IsRunning=%d)", is_running);
     return;
   }
+  gm.started_ns = now_ns();
   gm.phase = Phase::Running;
+}
+
+// Running, game thread: graphics-thread Start must follow lifecycle Start.
+void check_gfx_start(int64_t now) {
+  if (gm.gfx_start_seen || gm.started_ns == 0) return;
+  gm.updates_since_start++;
+  if (g_gfx_started.load()) {
+    gm.gfx_start_seen = true;
+    LOGI("xr-a: step 2: OK: graphics-thread Start seen %.1f s after Start_Injected",
+         static_cast<double>(now - gm.started_ns) / 1e9);
+    return;
+  }
+  if (now - gm.started_ns >= kGfxStartTimeoutNs && gm.updates_since_start >= kGfxStartMinUpdates) {
+    fail("graphics-thread Start not called %.0f s (%d frames) after lifecycle Start",
+         static_cast<double>(now - gm.started_ns) / 1e9, gm.updates_since_start);
+  }
 }
 
 void do_stop() {
@@ -742,8 +912,9 @@ void do_stop() {
   auto stop = reinterpret_cast<SelfFn>(icall("UnityEngine.IntegratedSubsystem::Stop_Injected"));
   if (stop == nullptr) {
     LOGE("xr-a: cannot stop the display subsystem: Stop_Injected icall missing");
-  } else if (!verify_icall("UnityEngine", "IntegratedSubsystem", "Stop_Injected", "System.Void")) {
-    LOGE("xr-a: cannot stop the display subsystem: Stop_Injected's managed signature not verified");
+  } else if (!verify_icall(reinterpret_cast<const void *>(stop), "UnityEngine", "IntegratedSubsystem",
+                           "Stop_Injected", "System.Void", kSigStop)) {
+    LOGE("xr-a: cannot stop the display subsystem: Stop_Injected's managed signature does not match");
   } else {
     try {
       stop(gm.subsystem);
@@ -755,6 +926,16 @@ void do_stop() {
   gm.phase = Phase::Stopped;
 }
 
+// Gave_up with no display subsystem: no provider callback can ever run, so end our OpenXR use from here (only the
+// instance exists). Retried on later updates while the instance thread still owns the state.
+void release_openxr_without_subsystem() {
+  if (gm.xr_released || gm.subsystem != 0) return;
+  if (split_disable("route A stopped before a display subsystem existed (see the 'xr-a:' lines)")) {
+    gm.xr_released = true;
+    LOGI("xr-a: stopped: no display subsystem, OpenXR released; the game keeps rendering flat");
+  }
+}
+
 void log_status(int64_t now) {
   if (gm.status_lines >= 200) return;  // after ~1000 s: no more lookups or reads
   if (now - gm.last_status_ns < kLogEveryNs) return;
@@ -763,8 +944,10 @@ void log_status(int64_t now) {
   // Each lookup runs once; hits and misses are both cached (game thread only).
   static CountFn count = [] {
     auto c = reinterpret_cast<CountFn>(icall("UnityEngine.XR.XRDisplaySubsystem::GetRenderPassCount_Injected"));
-    if (c != nullptr && !verify_icall("UnityEngine.XR", "XRDisplaySubsystem", "GetRenderPassCount_Injected", "System.Int32")) {
-      fail("XRDisplaySubsystem::GetRenderPassCount_Injected: managed signature not verified (see 'signature check' above)");
+    if (c != nullptr && !verify_icall(reinterpret_cast<const void *>(c), "UnityEngine.XR", "XRDisplaySubsystem",
+                                      "GetRenderPassCount_Injected", "System.Int32", kSigPassCount)) {
+      fail("XRDisplaySubsystem::GetRenderPassCount_Injected: managed signature does not match (see 'signature check' "
+           "above)");
       c = nullptr;
     }
     return c;
@@ -812,8 +995,10 @@ void route_a_on_menu_update() {
     case Phase::Find:
       if (now < gm.next_scan_ns) return;
       gm.next_scan_ns = now + 1'000'000'000LL;  // once a second
-      if (find_descriptor(gm.scans == 0 || gm.scans == 9)) {
-        gm.phase = Phase::Create;
+      if (!run_subsystem_manager_cctor()) {
+        gm.phase = Phase::Gave_up;
+      } else if (find_descriptor(gm.scans == 0 || gm.scans == 9)) {
+        gm.phase = check_graphics_api() ? Phase::Create : Phase::Gave_up;
       } else if (++gm.scans >= 10) {
         LOGE("xr-a: step 1: FAILED: no '%s' descriptor after %d s. Was the APK patched with --immersive "
              "--xr-provider (assets/bin/Data/UnitySubsystems/ZomgXR/UnitySubsystemsManifest.json)? Look for Unity's "
@@ -831,11 +1016,14 @@ void route_a_on_menu_update() {
       if (g_failed.load() && gm.phase != Phase::Running) gm.phase = Phase::Running;  // stop it below
       return;
     case Phase::Running:
+      check_gfx_start(now);
       log_status(now);
       if (g_failed.load()) do_stop();
       return;
-    case Phase::Stopped:
     case Phase::Gave_up:
+      release_openxr_without_subsystem();
+      return;
+    case Phase::Stopped:
       return;
   }
 }
@@ -846,8 +1034,11 @@ void route_a_on_menu_update() {
 // second copy of libzomg (not the one the proxy loaded: self_copy.h), forward to the primary copy, which holds
 // the state; this copy's constructor stayed inert. The primary may be a different build (hot-load), so its entry
 // point is looked up by name in that object, never computed from our own layout.
+// Which copy we are is decided from an internal-linkage address (plugin_load): an exported symbol's address could
+// resolve through the GOT to another copy's definition.
 extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API UnityPluginLoad(IUnityInterfaces *ifaces) {
-  zomg::self_copy::Primary p = zomg::self_copy::find_primary(reinterpret_cast<const void *>(&UnityPluginLoad));
+  const void *self = reinterpret_cast<const void *>(&zomg::xr::plugin_load);
+  zomg::self_copy::Primary p = zomg::self_copy::find_primary(self);
   if (!p.found || p.is_self) {
     zomg::xr::plugin_load(ifaces);
     return;
@@ -855,10 +1046,14 @@ extern "C" UNITY_INTERFACE_EXPORT void UNITY_INTERFACE_API UnityPluginLoad(IUnit
   // RTLD_NOLOAD with the primary's real path: returns the loaded object (matched by file), never loads one.
   void *h = dlopen(p.path, RTLD_NOW | RTLD_NOLOAD);
   auto fn = h ? reinterpret_cast<zomg::xr::PluginLoadFn>(dlsym(h, "UnityPluginLoad")) : nullptr;
-  if (fn == nullptr || fn == &UnityPluginLoad) {
+  // Never forward into this copy (that would recurse): compare load bases, not symbol addresses.
+  Dl_info fi{}, si{};
+  const bool fn_is_ours = fn != nullptr && dladdr(reinterpret_cast<const void *>(fn), &fi) != 0 &&
+                          dladdr(self, &si) != 0 && fi.dli_fbase == si.dli_fbase;
+  if (fn == nullptr || fn_is_ours) {
     LOGE("xr-a: UnityPluginLoad reached a second copy of libzomg, but the primary's (%s) could not be resolved "
          "(%s); registering nothing",
-         p.path, h ? "no UnityPluginLoad" : "dlopen RTLD_NOLOAD failed");
+         p.path, h == nullptr ? "dlopen RTLD_NOLOAD failed" : fn == nullptr ? "no UnityPluginLoad" : "it resolved to this copy");
     return;
   }
   LOGW("xr-a: UnityPluginLoad reached a second copy of libzomg; forwarding to the primary copy (%s)", p.path);

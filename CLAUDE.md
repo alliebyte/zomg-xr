@@ -26,9 +26,10 @@ Plain `claude` in this repo starts as the **maintainer** agent (`.claude/setting
 ```bash
 tools/build_native.sh
 python3 tools/patch_apk.py input/btd6-57.4/apk
-adb install-multiple -r build/patched/base.apk build/patched/split_config.arm64_v8a.apk
+adb install-multiple -r --no-incremental build/patched/base.apk build/patched/split_config.arm64_v8a.apk
 tools/push_assets.sh input/btd6-57.4/data     # only after a fresh install
 ```
+- **Always pass `--no-incremental`.** adb's default incremental install streams the APK on demand. After adb drops on 2026-11-26, the app was found freshly installed, with its data and asset cache gone (likely cause). After any install, check `dumpsys package com.ninjakiwi.bloonstd6 | grep firstInstallTime`. If it changed, the data was wiped: run `push_assets.sh` and tell the user.
 - `--immersive` (opt-in, M2.1) adds the VR manifest edits and the pinned OpenXR loader: `python3 tools/patch_apk.py --immersive input/btd6-57.4/apk`. Manifest changes need the full `install-multiple`, not `--split-only`.
 - For libzomg-only changes after one install, use `tools/build_native.sh && tools/hotload.sh` (needs `ANDROID_SERIAL`). Revert with `adb shell setprop debug.zomg.hotload 0`. See `docs/spike-modloader.md`, Fast loops.
 - The Quest is the only test device. Find its serial with `adb devices -l` (`model:Quest_3`) and set `ANDROID_SERIAL`. BlueStacks is also attached, so never run `adb` without a serial.

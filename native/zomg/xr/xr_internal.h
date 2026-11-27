@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <ctime>
+#include <optional>
 
 namespace zomg::xr {
 
@@ -167,9 +168,12 @@ bool split_frame_begin(SplitFrame *f);
 bool split_frame_end(SplitFrame *f, bool submit_layer);
 // Route A failed: end our use of OpenXR. Logs "xr: disabled: <reason>" and tears down like disable(): with the
 // session's context current it destroys everything, so the runtime sees the session end (before_teardown runs
-// first); otherwise it leaks everything and the session stays alive without frames. No frame may be open. Restores Unity's EGL binding. Returns true
-// once XR is finished (now or before); false while the instance thread still owns the state (instance not ready
-// yet), in which case the caller may retry later.
+// first); otherwise it leaks everything and the session stays alive without frames. No frame may be open. Restores
+// Unity's EGL binding. Returns true once XR is finished (now or before); false while the instance thread still
+// owns the state (instance not ready yet), in which case the caller may retry later.
+// Thread: Unity's graphics thread; or the game thread, but only while no display subsystem was ever created (no
+// provider callback can run, so no session exists and nothing else touches the state: only the instance is
+// destroyed).
 bool split_disable(const char *reason);
 
 // ---- Pbuffer stand-in for Unity's EGL window surface (xr_egl.cpp)
@@ -190,6 +194,9 @@ EglSurfaceCounts egl_surface_counts();
 
 // ---- Probes (xr_probe.cpp)
 void run_probes_once();
+// SystemInfo.graphicsDeviceType (11 OpenGLES3, 21 Vulkan): Unity's native icall, or the managed getter only if
+// SystemInfo is already initialised. Game thread only. nullopt if neither is available; *via says which ran.
+std::optional<int32_t> unity_graphics_device_type(const char **via);
 
 #if ZOMG_XR_A
 // ---- Route A (xr_route_a.cpp; compiled only with ZOMG_XR_A)

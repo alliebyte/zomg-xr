@@ -13,9 +13,33 @@ Static findings from M2.2, from the IL2CPP name index and `strings`/`nm` on the 
 - **Header source (2026-11-26):** `tools/unity_xr_headers.py` fetches 8 headers plus Unity's LICENSE from `googlevr/cardboard@8bd424da7f1e` `third_party/unity_plugin_api/`, pinned by SHA-256, into `build/cache/unity-xr-sdk-8bd424da7f1e/`.
   - These are Unity 2020.3–2021.2 layouts under fixed GUIDs. Our own structs are zero-padded (`Zeroed<T>`); structs Unity allocates must still match 6000.3.
   - **Licence caveat:** Unity Companion License v1.3, clause 1, permits use "in connection with" content under a valid Unity Engine License. A mod of someone else's Unity game doesn't obviously fit that wording. We redistribute nothing.
+  - **Checked against the Unity 6000.3.23f1 Editor (2026-11-26):** the Editor's `PluginAPI/` ships **no** XR SDK headers (`IUnityXRDisplay.h`, `UnitySubsystemTypes.h` and the rest are absent), so a local Editor install can't replace Cardboard as the source. `IUnityInterface.h` is identical. `IUnityGraphics.h` differs only in renderer enum values (GLES2 removed; Switch2 added), with no struct changes.
   - The user chose to proceed with these headers (option 1). Revisit before any public release (M7).
 - **Don't use** Unity's `libUnityOpenXR.so`, which is under the Unity Package Distribution License.
 - **Prior art** (both GPL-3.0; read them, don't copy code): uuvr (route A on PC) and UnityVRMod (route B, D3D11).
+- **Prior art, research of 2026-11-26** (sources are in the research report; read only, don't copy code):
+  - **Project06-VR** (no licence, so read-only) is **route A on Quest 3**, injected into a flat Android Unity 2022.3 IL2CPP APK (H).
+    - Packaging: the same manifest path (`assets/bin/Data/UnitySubsystems/<Name>/`), the Khronos loader, and the same VR categories.
+    - Provider: GLES only, two passes, `xrWaitFrame` in `PopulateNextFrameDesc`, 72 Hz.
+    - Start-up lessons:
+      - run the `SubsystemManager` `.cctor` before reading `s_IntegratedDescriptors`;
+      - set `m_SubsystemDescriptor` on the managed wrapper;
+      - start on the main thread from a game callback;
+      - `EGL_CONFIG_ID` can be 0 under `EGL_KHR_no_config_context`;
+      - the `IsRunning` icall lies, so judge success by the provider's own state;
+      - global `dlopen` interceptors and pre-managed IL2CPP lookups caused silent start-up failures.
+    - That game used `gfx-disable-mt-rendering=1`; ours uses `gfx-threading-mode=4`.
+  - **uuvr and LCVR** (GPL-3.0, PC) take route A through Unity's own OpenXR plugin, with an added manifest. uuvr has an open "Unity 6 doesn't work" issue.
+  - **UnityVRMod** (GPL-3.0) is route B: per-eye `Camera.Render` plus a copy. Multi-camera games break.
+  - **UEVR** is B+ in Unreal terms: it hijacks the engine's fake-stereo path.
+  - **No injected-mod precedent uses Vulkan.** Every Quest injection forces GLES.
+  - **Common pitfalls:**
+    - Screen Space Overlay canvases go missing or show in one eye only. Hook the render-mode setter, and see BTD6's VisionOS `MoveCanvasIntoWorldSpace`.
+    - The game keeps resetting the camera FOV.
+    - The game overwrites XR settings.
+  - **AppSW** (`XR_FB_space_warp`) is the only sanctioned half-rate path. It needs motion vectors and has artifacts on alpha, which BTD6 uses heavily. Prefer 72 Hz with a lower render scale.
+- **Open: persistent GLES.** `-e unity -force-gles` is an intent extra, and a launch from the Quest library sends none. Options: a hook in Unity's argument handling, or a `boot.config`/manifest change, which needs approval.
+- **Vulkan:** the `xrsdk-pre-init-library` boot.config key still works. After CVE-2025-59489 the command-line or intent form probably doesn't, on 6000.3 (M).
 - **Stereo will be multi-pass in either route.** The multiview/instancing shader variants were probably stripped from a non-XR build (L, to verify). That doubles draw calls, which matters for M3.4.
 
 ## Engine facts
@@ -28,7 +52,7 @@ Static findings from M2.2, from the IL2CPP name index and `strings`/`nm` on the 
   - the `UnityPluginLoad` path;
   - XR pre-init (`xrsdk-pre-init-library`);
   - the `IUnityXRDisplayInterface` GUID. The ABI is append-only under a fixed GUID.
-- **Unity's own Android layout puts manifests at `assets/bin/Data/UnitySubsystems/<Plugin>/UnitySubsystemsManifest.json` (M).** The only evidence is Unity's issue tracker.
+- **Unity's own Android layout puts manifests at `assets/bin/Data/UnitySubsystems/<Plugin>/UnitySubsystemsManifest.json` (H).** It was **verified on 6000.3** in run A2d (2026-11-26): Unity registered our `zomg-display` descriptor from the added manifest (`xr-a: step 1: OK`). Project06-VR also uses this path, on 2022.3.
 - **Managed wrappers stripped, icalls kept (H).**
   - Stripped wrappers: `IntegratedSubsystemDescriptor.Create`, `IntegratedSubsystem.Start/Stop`, `GL.IssuePluginEvent` and `Texture.GetNativeTexturePtr`.
   - Their icalls survive, e.g. `SubsystemDescriptorBindings::Create`, `IntegratedSubsystem::Start_Injected` and `GL::GLIssuePluginEvent`. Call them through `il2cpp_resolve_icall`.

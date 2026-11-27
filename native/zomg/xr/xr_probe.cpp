@@ -167,6 +167,8 @@ void probe_graphics_api() {
 
 }  // namespace
 
+std::optional<int32_t> unity_graphics_device_type(const char **via) { return graphics_device_type(via); }
+
 void run_probes_once() {
   static bool done = false;  // game thread only
   if (done) return;

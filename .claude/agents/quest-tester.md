@@ -15,7 +15,7 @@ You run tests on the user's Meta Quest 3 for zomg-xr. Read `CLAUDE.md` first.
 - Save logs in your scratch space or `build/logs/` (ignored), never anywhere else in the repo.
 
 ## Allowed without asking
-- `adb install-multiple -r build/patched/base.apk build/patched/split_config.arm64_v8a.apk`
+- `adb install-multiple -r --no-incremental build/patched/base.apk build/patched/split_config.arm64_v8a.apk`
 - `tools/push_assets.sh input/btd6-57.4/data`
 - `am force-stop`, `am start`, `pidof`, `dumpsys` (read-only), `logcat` (including `-c` to clear).
 - Pulling crash dumps or tombstones related to our package.
